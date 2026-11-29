@@ -13,6 +13,17 @@ import 'package:media_kit/generated/libmpv/bindings.dart' as generated;
 import 'package:media_kit/src/player/native/core/native_library.dart';
 import 'package:media_kit/src/values.dart';
 
+/// Handshake messages used to move the `mpv_handle` teardown into the worker
+/// isolate.
+///
+/// `mpv_terminate_destroy` joins libmpv's playback & GPU (vo) threads and can
+/// take hundreds of milliseconds. Running it on the isolate that talks to the
+/// UI (Flutter's UI isolate) freezes every frame in flight, so the worker --
+/// which is being torn down anyway -- performs it itself.
+const _kTerminate = <Object?>['media_kit.terminate'];
+const _kTerminating = <Object?>['media_kit.terminating'];
+const _kTerminated = <Object?>['media_kit.terminated'];
+
 /// {@template initializer_isolate}
 ///
 /// InitializerIsolate
@@ -64,6 +75,15 @@ class InitializerIsolate {
           // Intialiation complete.
           completer.complete();
         }
+        // Teardown progress reported by the worker (see [_kTerminating]).
+        else if (message is List) {
+          final int address = handle.address;
+          if (message.first == 'media_kit.terminating') {
+            _terminating[address] = true;
+          } else if (message.first == 'media_kit.terminated') {
+            _terminated[address] = true;
+          }
+        }
         // Forward events to the supplied callback.
         else if (message != null) {
           Pointer<generated.mpv_event> event = Pointer.fromAddress(message);
@@ -105,38 +125,65 @@ class InitializerIsolate {
   /// destroyed; its next call then touches freed memory and libmpv's Talloc
   /// canary check aborts the process:
   /// `Assertion failed: h->canary == CANARY (../ta/ta.c: ta_dbg_check_header)`.
-  Future<void> dispose(
+  /// With [terminate] the worker destroys the handle itself right before it
+  /// exits and this completes with `true`: the caller must then *not* call
+  /// `mpv_terminate_destroy` again. `false` means the caller still owns the
+  /// destroy (no worker isolate, or a worker that was killed before it reached
+  /// the terminate call).
+  Future<bool> dispose(
     generated.MPV mpv,
-    Pointer<generated.mpv_handle> handle,
-  ) async {
-    final port = _ports.remove(handle.address);
-    final isolate = _isolates.remove(handle.address);
-    final exited = _exited.remove(handle.address);
+    Pointer<generated.mpv_handle> handle, {
+    bool terminate = false,
+  }) async {
+    final address = handle.address;
+    final port = _ports.remove(address);
+    final isolate = _isolates.remove(address);
+    final exited = _exited.remove(address);
+
     if (port == null || isolate == null) {
-      return;
+      _terminating.remove(address);
+      _terminated.remove(address);
+      return false;
     }
 
-    // Ask the worker to stop; it sets `disposed` and reports `null` once the
-    // loop has actually been left.
-    port.send(null);
+    // Ask the worker to stop: it leaves `mpv_wait_event`, optionally destroys
+    // the handle, and reports back before exiting.
+    port.send(terminate ? _kTerminate : null);
     // Wake the (possibly infinite) `mpv_wait_event` so the loop can observe
-    // `disposed` instead of waiting for the next real event.
+    // the request instead of waiting for the next real event.
     mpv.mpv_wakeup(handle);
 
     var exitedInTime = false;
     if (exited != null) {
       // Never let a wedged isolate block teardown forever.
-      await exited.future.timeout(
-        const Duration(seconds: 2),
-        onTimeout: () {},
-      );
+      await exited.future.timeout(_exitTimeout, onTimeout: () {});
       exitedInTime = exited.isCompleted;
     }
 
-    // Only force-kill if the isolate did not confirm exit in time.
+    final terminating = _terminating.remove(address) ?? false;
+    final terminated = _terminated.remove(address) ?? false;
+
     if (!exitedInTime) {
+      // Only force-kill if the isolate did not confirm exit in time.
       isolate.kill(priority: Isolate.immediate);
+      if (terminating) {
+        // Killed *inside* `mpv_terminate_destroy`: the handle is in an
+        // undefined state and destroying it again would be a double free. A
+        // leaked handle is preferable to a crash.
+        print(
+          '[InitializerIsolate] worker stopped responding inside '
+          'mpv_terminate_destroy; handle leaked to avoid a double free',
+        );
+        return true;
+      }
+      print(
+        '[InitializerIsolate] worker did not confirm exit within '
+        '${_exitTimeout.inMilliseconds}ms; killed, caller destroys the handle',
+      );
+      return false;
     }
+
+    return terminated;
   }
 
   static void _mainloop(SendPort port) async {
@@ -149,6 +196,8 @@ class InitializerIsolate {
     late generated.MPV mpv;
 
     bool disposed = false;
+    // Set when the host asks the worker to destroy the handle itself.
+    bool terminate = false;
 
     Pointer<generated.mpv_handle>? handle;
 
@@ -161,6 +210,13 @@ class InitializerIsolate {
           completer.complete();
         } else if (message is bool) {
           completer.complete();
+        } else if (message is List &&
+            message.first == 'media_kit.terminate') {
+          if (handle != null) {
+            terminate = true;
+            disposed = true;
+            completer.complete();
+          }
         } else if (message == null) {
           if (handle != null) {
             disposed = true;
@@ -199,6 +255,16 @@ class InitializerIsolate {
       }
     }
 
+    if (terminate) {
+      // Destroy the handle from *this* isolate. `mpv_terminate_destroy` joins
+      // libmpv's playback & GPU (vo) threads and can take hundreds of
+      // milliseconds; doing it on the host (Flutter UI) isolate would freeze
+      // every frame in flight for that long.
+      port.send(_kTerminating);
+      mpv.mpv_terminate_destroy(handle);
+      port.send(_kTerminated);
+    }
+
     port.send(null);
     receiver.close();
   }
@@ -207,4 +273,14 @@ class InitializerIsolate {
   final _isolates = HashMap<int, Isolate>();
   /// Completes when the worker isolate has left its `mpv_wait_event` loop.
   final _exited = HashMap<int, Completer<void>>();
+  /// Set once the worker reported that it entered `mpv_terminate_destroy`.
+  final _terminating = HashMap<int, bool>();
+  /// Set once the worker reported that `mpv_terminate_destroy` returned.
+  final _terminated = HashMap<int, bool>();
+
+  /// Upper bound for the worker to leave its event loop & tear the handle down.
+  /// Kept generous because the destroy itself can take hundreds of
+  /// milliseconds; a wedged worker is killed and the caller is told whether it
+  /// may still destroy the handle (see [dispose]).
+  static const _exitTimeout = Duration(seconds: 2);
 }

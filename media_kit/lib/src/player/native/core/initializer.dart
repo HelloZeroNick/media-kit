@@ -62,13 +62,22 @@ class Initializer {
 
   /// Disposes [Pointer<mpv_handle>].
   ///
-  /// Awaits the wakeup/event machinery being fully torn down, so the caller can
-  /// destroy [ctx] afterwards without racing a still-running `mpv_wait_event`.
-  Future<void> dispose(Pointer<generated.mpv_handle> ctx) async {
+  /// Awaits the wakeup/event machinery being fully torn down, so [ctx] is never
+  /// destroyed while it is still in use.
+  ///
+  /// With [terminate] the event-loop isolate destroys [ctx] itself right before
+  /// it exits (see [InitializerIsolate.dispose]); the returned value is then
+  /// `true` and the caller must *not* call `mpv_terminate_destroy` again.
+  /// `false` means the caller still owns the destroy.
+  Future<bool> dispose(
+    Pointer<generated.mpv_handle> ctx, {
+    bool terminate = false,
+  }) async {
     if (_useIsolate) {
-      await InitializerIsolate().dispose(mpv, ctx);
+      return InitializerIsolate().dispose(mpv, ctx, terminate: terminate);
     } else {
       await InitializerNativeCallable(mpv).dispose(ctx);
+      return false;
     }
   }
 }

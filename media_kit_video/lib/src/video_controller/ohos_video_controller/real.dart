@@ -454,6 +454,16 @@ class OhosVideoController extends PlatformVideoController {
     );
   }
 
+  /// Grace period for libmpv's render thread to drop the last frames after
+  /// `vo=null`, before the texture is unregistered.
+  ///
+  /// Unregistering straight away leaves the producer writing into a destroyed
+  /// surface; `mpv_terminate_destroy` then has to join a still-live GPU output,
+  /// which is where the ~0.5s teardown on HarmonyOS comes from. Bounded, since
+  /// this runs inside `Player.dispose()` which callers may await when switching
+  /// the render path.
+  static const _voReleaseGrace = Duration(milliseconds: 80);
+
   /// Disposes the instance. Releases allocated resources back to the system.
   Future<void> _dispose() async {
     final pnSw = Stopwatch()..start();
@@ -474,16 +484,27 @@ class OhosVideoController extends PlatformVideoController {
       if (!platform.setPropertyDuringDispose('vo', 'null')) {
         debugPrint('[PN][vc] dispose: set vo=null failed');
       }
+      // The write above is queued on mpv's playback thread. Give it a couple of
+      // frames to unload the vo -- and with it the surface -- before the
+      // texture goes away, otherwise the teardown below has to join a live GPU
+      // output.
+      await Future<void>.delayed(_voReleaseGrace);
     }
     final handle = _handle;
     if (handle != null) {
       _controllers.remove(handle);
-      await _channel.invokeMethod(
-        'VideoOutputManager.Dispose',
-        {
-          'handle': handle.toString(),
-        },
-      );
+      try {
+        await _channel.invokeMethod(
+          'VideoOutputManager.Dispose',
+          {
+            'handle': handle.toString(),
+          },
+        );
+      } catch (exception, stacktrace) {
+        // A failed platform call must not skip the rest of the teardown.
+        debugPrint('[PN][vc] dispose: unregister texture failed: $exception');
+        debugPrint(stacktrace.toString());
+      }
     }
     debugPrint('[PN][vc] dispose done dt=${pnSw.elapsedMilliseconds}ms');
     wid.dispose();
