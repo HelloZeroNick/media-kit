@@ -24,6 +24,7 @@ import {
   SurfaceGeometry
 } from './MediaKitVideoPlatformView';
 import { common } from '@kit.AbilityKit';
+import { PerfHint } from './PerfHint';
 
 export default class MediaKitVideoPlugin implements FlutterPlugin, MethodCallHandler, AbilityAware {
   private channel: MethodChannel | null = null;
@@ -140,6 +141,18 @@ export default class MediaKitVideoPlugin implements FlutterPlugin, MethodCallHan
       }
       case "Utils.IsEmulator": {
         result.success(Utils.isEmulator());
+        break;
+      }
+      case "PerfHint.SetPlaying": {
+        // Advisory only: the reply never waits on the hint, so a slow or
+        // rejected report cannot delay the Dart side's playback calls.
+        const playing = call.argument("playing") === true;
+        if (playing) {
+          PerfHint.begin();
+        } else {
+          PerfHint.end();
+        }
+        result.success(PerfHint.isSupported());
         break;
       }
       case "Utils.EnterNativeFullscreen": {

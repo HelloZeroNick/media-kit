@@ -47,6 +47,10 @@ class OhosVideoController extends PlatformVideoController {
   /// [StreamSubscription] for listening to video [Rect].
   StreamSubscription<VideoParams>? videoParamsSubscription;
 
+  /// [StreamSubscription] for the playback state that drives the performance
+  /// hint.
+  StreamSubscription<bool>? playingSubscription;
+
   /// Whether the video is rendered into a native XComponent instead of a
   /// Flutter texture. Required for HDR output, see
   /// [VideoControllerConfiguration.usePlatformView].
@@ -161,11 +165,41 @@ class OhosVideoController extends PlatformVideoController {
     });
   }
 
+  /// Whether the playback hint in the platform layer is currently armed.
+  ///
+  /// Tracked here, not in the platform layer, so the channel is only written
+  /// when the state actually changes: `playing` flips for reasons that do not
+  /// concern the hint (a seek, a buffering pause), and every write costs an
+  /// IPC round trip.
+  bool _hintPlaying = false;
+
+  /// Reports playback to the platform's performance hint, if it has one.
+  ///
+  /// Fire and forget in both directions: the hint is advisory, so nothing on
+  /// the Dart side should wait for it or care whether it landed.
+  Future<void> _reportPlaying(bool playing) async {
+    if (_hintPlaying == playing) {
+      return;
+    }
+    _hintPlaying = playing;
+    try {
+      await _channel.invokeMethod('PerfHint.SetPlaying', {
+        'playing': playing,
+      });
+    } catch (exception) {
+      // A platform without the hint simply does not answer; not a failure.
+      debugPrint('[PN][vc] perf hint unavailable: $exception');
+    }
+  }
+
   /// {@macro ohos_video_controller}
   OhosVideoController._(
     super.player,
     super.configuration,
   ) {
+    playingSubscription = player.stream.playing.listen(
+      (playing) => _reportPlaying(playing),
+    );
     videoParamsSubscription = player.stream.videoParams.listen(
       (event) => lock.synchronized(() async {
         int width;
@@ -635,6 +669,11 @@ class OhosVideoController extends PlatformVideoController {
     // they would write `vo` against a released one.
     _pendingVoTimeoutTimer?.cancel();
     _pendingVoTimeoutTimer = null;
+    await playingSubscription?.cancel();
+    playingSubscription = null;
+    // Release the hint explicitly: it is scoped to this player's playback and
+    // would otherwise stay armed until it expires.
+    unawaited(_reportPlaying(false));
     await videoParamsSubscription?.cancel();
     await detachPlatformView();
     // detachPlatformView is a no-op on the texture path (_platformViewId is
