@@ -29,6 +29,7 @@ import 'package:media_kit/src/models/video_params.dart';
 import 'package:media_kit/src/player/native/core/fallback_bitrate_handler.dart';
 import 'package:media_kit/src/player/native/core/initializer.dart';
 import 'package:media_kit/src/player/native/core/native_library.dart';
+import 'package:media_kit/src/player/native/player/ohos_playback_guard.dart';
 import 'package:media_kit/src/player/native/utils/android_asset_loader.dart';
 import 'package:media_kit/src/player/native/utils/android_helper.dart';
 import 'package:media_kit/src/player/native/utils/isolates.dart';
@@ -79,10 +80,119 @@ class NativePlayer extends PlatformPlayer {
       : mpv = generated.MPV(DynamicLibrary.open(NativeLibrary.path)) {
     future = _create()
       ..then((_) {
+        _startPlaybackGuard();
         try {
           configuration.ready?.call();
         } catch (_) {}
       });
+  }
+
+  /// Watchdog for the HarmonyOS stall states that mpv does not recover from on
+  /// its own. Created once [_create] completes and stopped on [dispose].
+  ///
+  /// Only constructed on HarmonyOS: every recovery it performs exists to work
+  /// around OHOS-specific behaviour (OHAudio focus handling, the XComponent
+  /// surface handshake, the OHCodec path), and running periodic property reads
+  /// on the other platforms would be pure overhead.
+  OhosPlaybackGuard? _ohosGuard;
+
+  /// Track selection made explicitly by the caller for the current media.
+  ///
+  /// The playback guard must not override a deliberate choice, but it does need
+  /// to know one was made: mpv reports both "the caller picked no track" and
+  /// "the core deselected a broken track" as the same `no`. Keyed by track
+  /// type, cleared in [open].
+  final Map<String, bool> _trackSelectionChosen = {};
+
+  void _startPlaybackGuard() {
+    if (Platform.operatingSystem != 'ohos' || disposed || _ohosGuard != null) {
+      return;
+    }
+    _ohosGuard = OhosPlaybackGuard(
+      snapshot: () => OhosPlaybackSnapshot(
+        idle: _idleActive,
+        playing: state.playing,
+        completed: state.completed,
+        position: state.position,
+        duration: state.duration,
+        eofReached: _eofReached,
+        pausedForCache: _pausedForCache,
+        audioOutput: _currentAo,
+        voConfigured: _voConfigured,
+        hasAudio: state.tracks.audio.any(
+          (track) => track.id != 'auto' && track.id != 'no',
+        ),
+        hasVideo: state.tracks.video.any(
+          (track) => track.id != 'auto' && track.id != 'no',
+        ),
+        audioSelected: state.track.audio.id,
+        videoSelected: state.track.video.id,
+      ),
+      command: _command,
+      setProperty: _setPropertyString,
+      log: (message) {
+        if (!logController.isClosed) {
+          logController.add(
+            PlayerLog(
+              prefix: 'media_kit',
+              level: 'warn',
+              text: '[guard] $message',
+            ),
+          );
+        }
+      },
+      // A track the caller picked is never replaced: only a selection the core
+      // dropped on its own is repaired. Cleared whenever a media is opened, so
+      // this reflects the current media only.
+      audioChosenByUser: () => _trackSelectionChosen['audio'] ?? false,
+      videoChosenByUser: () => _trackSelectionChosen['video'] ?? false,
+      disposed: () => disposed,
+      onSeekRecovered: _clearCompleted,
+    )..start();
+  }
+
+  /// `eof-reached`, kept separately from [state.completed]: the guard has to
+  /// tell "the media ended" apart from "the demuxer reported an end-of-file
+  /// condition while seconds of media are still left".
+  bool _eofReached = false;
+
+  /// `paused-for-cache`, kept because [state.buffering] is also driven by
+  /// `core-idle` and so is not a faithful cache-stall signal.
+  bool _pausedForCache = false;
+
+  /// `current-ao`: empty when no audio output exists at all.
+  String _currentAo = '';
+
+  /// `vo-configured`: false once the video output failed to configure.
+  bool _voConfigured = true;
+
+  /// `idle-active`: true when no media is loaded at all.
+  bool _idleActive = true;
+
+  /// Clears the end-of-media flags after a recovery seek.
+  ///
+  /// An end-of-file condition sets both `eof-reached` in mpv and [state]
+  /// completed; the seek clears the former, and this clears the latter so the
+  /// UI does not stay on its "finished" screen while playback runs again.
+  void _clearCompleted() {
+    _eofReached = false;
+    if (!state.completed) {
+      return;
+    }
+    // Restoring `playing` is part of the recovery: the end-of-file handler
+    // turned it off, and playback really is running again after the seek.
+    // While a [open] is in flight the caller owns that flag, so it is left
+    // alone there.
+    state = state.copyWith(
+      completed: false,
+      playing: isPlayingStateChangeAllowed ? true : state.playing,
+    );
+    if (!completedController.isClosed) {
+      completedController.add(false);
+    }
+    if (isPlayingStateChangeAllowed && !playingController.isClosed) {
+      playingController.add(true);
+    }
   }
 
   /// Disposes the [Player] instance & releases the resources.
@@ -97,6 +207,11 @@ class NativePlayer extends PlatformPlayer {
 
       await NativeReferenceHolder.instance.remove(ctx);
       await stop(notify: false, synchronized: false);
+
+      // Stop before the handle is destroyed: the watchdog reads properties
+      // through `ctx` and must not outlive it.
+      _ohosGuard?.stop();
+      _ohosGuard = null;
 
       disposed = true;
 
@@ -189,6 +304,17 @@ class NativePlayer extends PlatformPlayer {
         open: true,
         synchronized: false,
       );
+
+      // A new media starts with the default track selection: any choice the
+      // caller made for the previous one no longer applies, and the playback
+      // guard has to be free to repair a selection the core drops again.
+      _trackSelectionChosen.clear();
+      // The diagnostic mirrors belong to the media that is going away.
+      _eofReached = false;
+      _pausedForCache = false;
+      _currentAo = '';
+      _voConfigured = true;
+      _ohosGuard?.reset();
 
       // Enter paused state.
       await _setPropertyFlag('pause', true);
@@ -1000,6 +1126,9 @@ class NativePlayer extends PlatformPlayer {
       await waitForPlayerInitialization;
       await waitForVideoControllerInitializationIfAttached;
 
+      // Recorded so the playback guard leaves a deliberate choice alone; see
+      // [NativePlayer._trackSelectionChosen].
+      _trackSelectionChosen['video'] = true;
       await _setPropertyString('vid', track.id);
       state = state.copyWith(
         track: state.track.copyWith(
@@ -1043,6 +1172,9 @@ class NativePlayer extends PlatformPlayer {
       await waitForPlayerInitialization;
       await waitForVideoControllerInitializationIfAttached;
 
+      // Recorded so the playback guard leaves a deliberate choice alone; see
+      // [NativePlayer._trackSelectionChosen].
+      _trackSelectionChosen['audio'] = true;
       if (track.uri) {
         await _command(
           [
@@ -1570,6 +1702,7 @@ class NativePlayer extends PlatformPlayer {
       final prop = event.ref.data.cast<generated.mpv_event_property>();
       if (prop.ref.name.cast<Utf8>().toDartString() == 'idle-active' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_FLAG) {
+        _idleActive = prop.ref.data.cast<Int8>().value == 1;
         await future;
         // The [Player] has entered the idle state; initialization is complete.
         if (!completer.isCompleted) {
@@ -1728,10 +1861,27 @@ class NativePlayer extends PlatformPlayer {
       if (prop.ref.name.cast<Utf8>().toDartString() == 'paused-for-cache' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_FLAG) {
         final buffering = prop.ref.data.cast<Int8>().value == 1;
+        _pausedForCache = buffering;
         state = state.copyWith(buffering: buffering);
         if (!bufferingController.isClosed) {
           bufferingController.add(buffering);
         }
+      }
+      if (prop.ref.name.cast<Utf8>().toDartString() == 'current-ao' &&
+          prop.ref.format == generated.mpv_format.MPV_FORMAT_NODE) {
+        // Empty means there is no audio output at all: either it was never
+        // created, or its track was deselected after a failed open. That is
+        // what the playback guard's audio recovery keys off.
+        final node = prop.ref.data.cast<generated.mpv_node>().ref;
+        _currentAo = node.format == generated.mpv_format.MPV_FORMAT_STRING
+            ? node.u.string.cast<Utf8>().toDartString()
+            : '';
+      }
+      if (prop.ref.name.cast<Utf8>().toDartString() == 'vo-configured' &&
+          prop.ref.format == generated.mpv_format.MPV_FORMAT_FLAG) {
+        // False after the video output failed to configure; the core will never
+        // feed it again, and the chain stays an empty shell.
+        _voConfigured = prop.ref.data.cast<Int8>().value == 1;
       }
       if (prop.ref.name.cast<Utf8>().toDartString() == 'demuxer-cache-time' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_DOUBLE) {
@@ -2170,6 +2320,7 @@ class NativePlayer extends PlatformPlayer {
       if (prop.ref.name.cast<Utf8>().toDartString() == 'eof-reached' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_FLAG) {
         final value = prop.ref.data.cast<Bool>().value;
+        _eofReached = value;
         if (value) {
           if (isPlayingStateChangeAllowed) {
             state = state.copyWith(
@@ -2662,6 +2813,29 @@ class NativePlayer extends PlatformPlayer {
         'dither': 'no',
         'cache': 'yes',
         'cache-on-disk': 'yes',
+        // HarmonyOS only: both options below exist to turn two of the failure
+        // states the playback watchdog detects into recoverable ones. They are
+        // scoped here because each changes behaviour the other platforms rely
+        // on.
+        if (Platform.operatingSystem == 'ohos') ...{
+          // An audio output that cannot be opened must not deselect the track:
+          // the null fallback keeps the chain (and the track) alive, which is
+          // the only state from which the output can be reloaded later.
+          // Falling back to a silent driver is strictly better than a track
+          // that mpv never re-selects.
+          'audio-fallback-to-null': 'yes',
+          // ffmpeg's http layer only reconnects *seekable* inputs by default; a
+          // live or fragmented stream is flagged non-seekable and its read loop
+          // ignores the reconnect options entirely. This lets it retry those as
+          // well. The bounds matter: an unbounded reconnect would turn a stream
+          // that is genuinely over into one that never reports its end.
+          'stream-lavf-o': [
+            'reconnect_streamed=1',
+            'reconnect_delay_max=7',
+            'reconnect_max_retries=5',
+            'reconnect_delay_total_max=30',
+          ].join(','),
+        },
         'hr-seek': 'yes',
         'hr-seek-framedrop': 'no',
         'correct-downscaling': 'no',
@@ -2737,6 +2911,11 @@ class NativePlayer extends PlatformPlayer {
         'track-list': generated.mpv_format.MPV_FORMAT_NODE,
         'eof-reached': generated.mpv_format.MPV_FORMAT_FLAG,
         'idle-active': generated.mpv_format.MPV_FORMAT_FLAG,
+        // Not exposed as PlayerState, but they are the only way to tell "the
+        // output is broken" from "the output produced nothing yet": both look
+        // like an unavailable parameter from the outside.
+        'current-ao': generated.mpv_format.MPV_FORMAT_NODE,
+        'vo-configured': generated.mpv_format.MPV_FORMAT_FLAG,
         'sub-text': generated.mpv_format.MPV_FORMAT_NODE,
         'secondary-sub-text': generated.mpv_format.MPV_FORMAT_NODE,
       }.forEach(

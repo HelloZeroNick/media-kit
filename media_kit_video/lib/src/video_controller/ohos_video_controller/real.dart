@@ -65,6 +65,41 @@ class OhosVideoController extends PlatformVideoController {
   /// has been pinned. Null once activated.
   String? _pendingVo;
 
+  /// Fallback for [_pendingVo]: if no usable geometry is ever reported, the
+  /// video output is still activated after this delay.
+  ///
+  /// Activating `vo` before the surface has a size makes mpv's first video
+  /// reconfiguration fail, and mpv treats that failure as terminal — it tears
+  /// the chain down and deselects the video track, so nothing is ever decoded
+  /// and no size is ever reported. That is a deadlock, not a slow start:
+  /// holding `vo` back avoids it, but holding it back forever would leave the
+  /// player with no video output at all when a stream genuinely reports no
+  /// display size. After this long the bet is that the surface is usable and
+  /// the safest thing left is to try.
+  static const Duration _pendingVoTimeout = Duration(seconds: 4);
+
+  /// Attempts at resolving a platform view's surface before giving up.
+  ///
+  /// ArkUI creates the surface asynchronously, and leaving fullscreen straight
+  /// after entering it disposes the view before that happens. Three spaced
+  /// attempts ride out the first case without spinning on the second.
+  static const int _surfaceLookupAttempts = 3;
+
+  /// Delay between two surface lookups.
+  static const Duration _surfaceLookupDelay = Duration(milliseconds: 120);
+
+  /// Surface the video output is currently bound to, and the output it was
+  /// activated with. Together they tell a geometry update on the live surface
+  /// apart from a new surface that has to be bound from scratch.
+  int? _boundSurface;
+  String? _boundVo;
+
+  Timer? _pendingVoTimeoutTimer;
+
+  /// Whether the last pending activation came from the timeout rather than a
+  /// size report. Only used for the diagnostic line.
+  bool _pendingVoViaTimeout = false;
+
   /// Largest surface this platform will actually hand back, per axis.
   ///
   /// Measured, not guessed: asking for a 7680x4320 texture buffer on HarmonyOS
@@ -172,12 +207,7 @@ class OhosVideoController extends PlatformVideoController {
 
     // Geometry is pinned now: activate the video output that create()
     // held back because the surface had no size yet.
-    final pendingVo = _pendingVo;
-    if (pendingVo != null) {
-      _pendingVo = null;
-      await setProperty('vo', pendingVo);
-      debugPrint('[PN][vc] vo activated after geometry');
-    }
+    await _activatePendingVo();
 
     rect.value = Rect.fromLTWH(
       0.0,
@@ -194,6 +224,45 @@ class OhosVideoController extends PlatformVideoController {
     _appliedWidth = width;
     _appliedHeight = height;
     _lastSurfaceSizeAt = DateTime.now();
+  }
+
+  /// Activates a video output that was held back waiting for geometry.
+  ///
+  /// Idempotent: whichever of the size report and the timeout gets here first
+  /// wins, and the other becomes a no-op.
+  Future<void> _activatePendingVo() async {
+    final pendingVo = _pendingVo;
+    if (pendingVo == null) {
+      return;
+    }
+    _pendingVo = null;
+    _pendingVoTimeoutTimer?.cancel();
+    _pendingVoTimeoutTimer = null;
+    await setProperty('vo', pendingVo);
+    _boundVo = pendingVo;
+    debugPrint(
+        '[PN][vc] vo activated ${_pendingVoViaTimeout ? 'by timeout' : 'after geometry'}');
+    _pendingVoViaTimeout = false;
+  }
+
+  /// Arms [_pendingVoTimeout], if a video output is being held back.
+  void _armPendingVoTimeout() {
+    _pendingVoTimeoutTimer?.cancel();
+    _pendingVoTimeoutTimer = Timer(_pendingVoTimeout, () {
+      _pendingVoTimeoutTimer = null;
+      unawaited(
+        lock.synchronized(() async {
+          if (_pendingVo == null) {
+            return;
+          }
+          // The video output is what reports geometry in the first place, so
+          // without it the player can never recover on its own. Better to try
+          // and let the playback guard repair a failure than not to try.
+          _pendingVoViaTimeout = true;
+          await _activatePendingVo();
+        }),
+      );
+    });
   }
 
   /// {@macro ohos_video_controller}
@@ -416,6 +485,7 @@ class OhosVideoController extends PlatformVideoController {
         await controller.setProperty('vo', configuration.vo!);
       } else {
         controller._pendingVo = configuration.vo;
+        controller._armPendingVoTimeout();
       }
     });
 
@@ -436,32 +506,108 @@ class OhosVideoController extends PlatformVideoController {
       return;
     }
 
-    final surfaceId = await _channel.invokeMethod(
-      'PlatformView.GetSurfaceId',
-      {
-        'viewId': viewId.toString(),
-      },
-    );
-    if (surfaceId == null) {
+    final data = await _waitForSurface(viewId);
+    if (data == null) {
       return;
     }
 
     _platformViewId = viewId;
-    await _bindSurface(viewId, int.parse(surfaceId.toString()));
+    await _bindSurface(
+      viewId,
+      int.parse(data['surfaceId'].toString()),
+      width: int.tryParse(data['width']?.toString() ?? '') ?? 0,
+      height: int.tryParse(data['height']?.toString() ?? '') ?? 0,
+    );
+  }
+
+  /// Asks the native side for the view's surface, retrying a bounded number of
+  /// times.
+  ///
+  /// The reply is null when the view was disposed before ArkUI created its
+  /// surface — leaving fullscreen right after entering it does that. Giving up
+  /// at the first null used to leave mpv with `vo=null` for good, which is a
+  /// black screen with no way back, so a few deferred attempts are worth it.
+  Future<Map<dynamic, dynamic>?> _waitForSurface(int viewId) async {
+    for (int attempt = 0; attempt < _surfaceLookupAttempts; attempt++) {
+      if (attempt > 0) {
+        await Future<void>.delayed(_surfaceLookupDelay);
+      }
+      if (_platformViewId != null && _platformViewId != viewId) {
+        // Detached, or another view took over: nothing left to attach.
+        return null;
+      }
+      try {
+        final data = await _channel.invokeMethod(
+          'PlatformView.GetSurfaceId',
+          {
+            'viewId': viewId.toString(),
+          },
+        );
+        if (data is Map && data['surfaceId'] != null) {
+          return data;
+        }
+      } catch (exception, stacktrace) {
+        // The plugin answers "unavailable" once the view is gone; retrying is
+        // harmless and stops on the last attempt.
+        debugPrint('[PN][vc] surface lookup failed: $exception');
+        debugPrint(stacktrace.toString());
+      }
+    }
+    debugPrint('[PN][vc] no surface for view $viewId after '
+        '$_surfaceLookupAttempts attempts');
+    return null;
   }
 
   /// Points mpv at [surface], the XComponent surface of the view [viewId].
-  Future<void> _bindSurface(int viewId, int surface) async {
+  ///
+  /// [width] and [height] are the buffer geometry ArkUI reported, or 0 when it
+  /// is not known yet. mpv's first video reconfiguration fails on a window
+  /// whose geometry was never set and that failure is terminal, so the output
+  /// is held back until the size is known — with [_pendingVoTimeout] as the way
+  /// out if it never is.
+  Future<void> _bindSurface(
+    int viewId,
+    int surface, {
+    int width = 0,
+    int height = 0,
+  }) async {
+    final sized = width > 0 && height > 0;
+
     await lock.synchronized(() async {
       // Detached while waiting for the lock: the surface may already be gone.
       if (_platformViewId != viewId) {
         return;
       }
-      // As with the texture path, the surface has to be known before the GPU
-      // video output is brought up.
+
+      if (_boundSurface == surface && _boundVo != null) {
+        // Same surface, still bound: this is a geometry update, not a rebind.
+        // Re-pointing the output would tear the video chain down and flash the
+        // picture for nothing; writing the size alone is enough, mpv turns it
+        // into a resize of the existing output.
+        if (sized) {
+          await setProperty('ohos-surface-size', '${width}x$height');
+        }
+        return;
+      }
+
+      // A different surface, or one that was never activated: the output has
+      // to be pointed at it from scratch. As with the texture path, the
+      // surface has to be known before the GPU video output is brought up, and
+      // it has to carry a size before the output is activated.
+      _boundVo = null;
       await setProperty('vo', 'null');
       await setProperty('wid', surface.toString());
-      await setProperty('vo', configuration.vo!);
+      _boundSurface = surface;
+      if (sized) {
+        await setProperty('ohos-surface-size', '${width}x$height');
+        await setProperty('vo', configuration.vo!);
+        _boundVo = configuration.vo;
+      } else {
+        // Geometry unknown: activate later, from the size report or the
+        // timeout.
+        _pendingVo = configuration.vo;
+        _armPendingVoTimeout();
+      }
     });
 
     // Detached meanwhile: detachPlatformView has already cleared [wid], and
@@ -481,11 +627,19 @@ class OhosVideoController extends PlatformVideoController {
     try {
       switch (call.method) {
         case 'PlatformView.SurfaceChanged':
-          final viewId = int.parse(call.arguments['viewId'].toString());
-          final surface = int.parse(call.arguments['surfaceId'].toString());
+          final arguments = call.arguments as Map;
+          final viewId = int.parse(arguments['viewId'].toString());
+          final surface = int.parse(arguments['surfaceId'].toString());
+          final width = int.tryParse(arguments['width']?.toString() ?? '') ?? 0;
+          final height = int.tryParse(arguments['height']?.toString() ?? '') ?? 0;
           for (final controller in [..._controllers.values]) {
             if (controller._platformViewId == viewId) {
-              await controller._bindSurface(viewId, surface);
+              await controller._bindSurface(
+                viewId,
+                surface,
+                width: width,
+                height: height,
+              );
             }
           }
           break;
@@ -517,6 +671,12 @@ class OhosVideoController extends PlatformVideoController {
     }
     _platformViewId = null;
     wid.value = null;
+    // The pending activation belongs to the view that is going away.
+    _pendingVo = null;
+    _boundSurface = null;
+    _boundVo = null;
+    _pendingVoTimeoutTimer?.cancel();
+    _pendingVoTimeoutTimer = null;
 
     // Same disposed-guard problem as in [_dispose]: a detach racing
     // Player.dispose() must not lose the PlatformView.Dispose call below.
@@ -552,9 +712,10 @@ class OhosVideoController extends PlatformVideoController {
     final pnSw = Stopwatch()..start();
     debugPrint('[PN][vc] dispose begin');
     _pendingVo = null;
-    // A coalesced size update must not fire into a controller whose texture
-    // is already gone -- it would write `ohos-surface-size` and `vo` against
-    // a released surface.
+    // Timers must not fire into a controller whose surface is already gone:
+    // they would write `ohos-surface-size` and `vo` against a released one.
+    _pendingVoTimeoutTimer?.cancel();
+    _pendingVoTimeoutTimer = null;
     _surfaceSizePendingTimer?.cancel();
     _surfaceSizePendingTimer = null;
     await videoParamsSubscription?.cancel();

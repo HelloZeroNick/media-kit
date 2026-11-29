@@ -17,11 +17,22 @@ const TAG = "MediaKitVideoPlatformView";
 
 export const MEDIA_KIT_VIDEO_VIEW_TYPE: string = "com.alexmercerind/media_kit_video/view";
 
+/** Buffer geometry reported by ArkUI for an XComponent. */
+export interface SurfaceGeometry {
+  width: number;
+  height: number;
+}
+
 /**
  * Called when a view that already handed its surface to the Dart side gets a
  * new one, so mpv can be pointed at it.
+ *
+ * The size is the surface's current buffer geometry as ArkUI reports it, or 0
+ * when it is not known yet. libmpv needs it: its first video reconfiguration
+ * fails outright on a window whose buffer geometry was never set, and that
+ * failure is terminal.
  */
-export type SurfaceReplacedListener = (viewId: number, surfaceId: string) => void;
+export type SurfaceReplacedListener = (viewId: number, surfaceId: string, width: number, height: number) => void;
 
 /**
  * XComponent controller that forwards surface lifecycle to the owning
@@ -45,6 +56,7 @@ class MediaKitXComponentController extends XComponentController {
 
   onSurfaceChanged(surfaceId: string, rect: SurfaceRect): void {
     Log.i(TAG, `onSurfaceChanged: ${surfaceId} ${rect.surfaceWidth}x${rect.surfaceHeight}`);
+    this.owner.onSurfaceChanged(surfaceId, rect.surfaceWidth, rect.surfaceHeight);
   }
 
   onSurfaceDestroyed(surfaceId: string): void {
@@ -107,6 +119,11 @@ export class MediaKitVideoPlatformView extends PlatformView {
   // the XComponent and its surface. Without telling mpv, it keeps drawing into
   // the destroyed window and the video goes black.
   private deliveredSurfaceId: string = '';
+  // Latest buffer geometry ArkUI reported for this view, 0 until it has been
+  // laid out. Handed to the Dart side so libmpv never activates its video
+  // output against an unsized window.
+  private width: number = 0;
+  private height: number = 0;
   private onSurfaceReplaced: SurfaceReplacedListener;
 
   constructor(viewId: number, onSurfaceReplaced: SurfaceReplacedListener) {
@@ -147,7 +164,35 @@ export class MediaKitVideoPlatformView extends PlatformView {
       return;
     }
     this.deliveredSurfaceId = surfaceId;
-    this.onSurfaceReplaced(this.viewId, surfaceId);
+    this.onSurfaceReplaced(this.viewId, surfaceId, this.width, this.height);
+  }
+
+  /**
+   * ArkUI reports the XComponent's geometry as it is laid out. mpv needs it
+   * before its video output is activated, because a window without a buffer
+   * geometry makes the first video reconfiguration fail, and libmpv treats
+   * that failure as terminal.
+   *
+   * A surface that is already in use is re-reported: the geometry may have
+   * been 0 when it was handed over, and this is the first moment it is known.
+   */
+  onSurfaceChanged(surfaceId: string, width: number, height: number): void {
+    if (width <= 0 || height <= 0) {
+      return;
+    }
+    // ArkUI reports this on every layout pass, including the ones that change
+    // nothing. Each report the Dart side accepts is a property write that mpv
+    // turns into a resize, so only real changes are forwarded.
+    const changed = this.width !== width || this.height !== height;
+    this.width = width;
+    this.height = height;
+    if (this.deliveredSurfaceId !== surfaceId) {
+      return;
+    }
+    if (!changed) {
+      return;
+    }
+    this.onSurfaceReplaced(this.viewId, surfaceId, width, height);
   }
 
   onSurfaceDestroyed(surfaceId: string): void {
@@ -173,6 +218,12 @@ export class MediaKitVideoPlatformView extends PlatformView {
     });
   }
 
+  /** Latest buffer geometry ArkUI reported, 0x0 until the view is laid out. */
+  getGeometry(): SurfaceGeometry {
+    const geometry: SurfaceGeometry = { width: this.width, height: this.height };
+    return geometry;
+  }
+
   dispose(): void {
     // Leaving fullscreen right after entering it disposes the view before
     // ArkUI creates its surface. Dropping the waiters would leave the Dart
@@ -183,6 +234,8 @@ export class MediaKitVideoPlatformView extends PlatformView {
     waiting.forEach((resolve: (surfaceId: string | null) => void) => resolve(null));
     this.surfaceId = '';
     this.deliveredSurfaceId = '';
+    this.width = 0;
+    this.height = 0;
   }
 }
 
