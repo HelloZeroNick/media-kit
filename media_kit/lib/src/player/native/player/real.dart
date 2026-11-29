@@ -107,9 +107,20 @@ class NativePlayer extends PlatformPlayer {
       // Destroying while `mpv_wait_event` is still running makes libmpv access
       // freed memory and abort through its Talloc canary check:
       // `Assertion failed: h->canary == CANARY (../ta/ta.c: ...)`.
-      await Initializer(mpv).dispose(ctx);
+      //
+      // The worker isolate destroys the handle itself before exiting:
+      // `mpv_terminate_destroy` joins libmpv's playback & GPU (vo) threads and
+      // can block for hundreds of milliseconds, which must never happen on the
+      // caller's isolate -- on Flutter that is the UI isolate, and freezing it
+      // stalls every frame in flight (observed: ~0.5s of no frames at all when
+      // leaving the player screen).
+      final terminated = await Initializer(mpv).dispose(ctx, terminate: true);
 
-      mpv.mpv_terminate_destroy(ctx);
+      if (!terminated) {
+        // No worker isolate to do it for us, or the worker was killed before it
+        // reached the terminate call.
+        mpv.mpv_terminate_destroy(ctx);
+      }
     }
 
     if (synchronized) {
