@@ -20,7 +20,8 @@ import { Utils } from './Utils';
 import { VideoOutputManager } from './VideoOutputManager';
 import {
   MediaKitVideoPlatformViewFactory,
-  MEDIA_KIT_VIDEO_VIEW_TYPE
+  MEDIA_KIT_VIDEO_VIEW_TYPE,
+  SurfaceGeometry
 } from './MediaKitVideoPlatformView';
 import { common } from '@kit.AbilityKit';
 
@@ -53,7 +54,8 @@ export default class MediaKitVideoPlugin implements FlutterPlugin, MethodCallHan
     // Registered unconditionally; the Dart side only instantiates the view
     // when platform view rendering is requested (needed for HDR output).
     this.platformViewFactory = new MediaKitVideoPlatformViewFactory(
-      (viewId: number, surfaceId: string) => this.notifySurfaceReplaced(viewId, surfaceId));
+      (viewId: number, surfaceId: string, width: number, height: number) =>
+        this.notifySurfaceReplaced(viewId, surfaceId, width, height));
     binding.getPlatformViewRegistry()
       ?.registerViewFactory(MEDIA_KIT_VIDEO_VIEW_TYPE, this.platformViewFactory);
   }
@@ -71,10 +73,12 @@ export default class MediaKitVideoPlugin implements FlutterPlugin, MethodCallHan
   // The XComponent behind a platform view was rebuilt (see
   // MediaKitVideoPlatformView.deliveredSurfaceId); the Dart side re-points
   // mpv's --wid at the new surface.
-  private notifySurfaceReplaced(viewId: number, surfaceId: string): void {
+  private notifySurfaceReplaced(viewId: number, surfaceId: string, width: number, height: number): void {
     const args: Map<string, string> = new Map();
     args.set('viewId', viewId.toString());
     args.set('surfaceId', surfaceId);
+    args.set('width', width.toString());
+    args.set('height', height.toString());
     this.channel?.invokeMethod('PlatformView.SurfaceChanged', args);
   }
 
@@ -113,7 +117,18 @@ export default class MediaKitVideoPlugin implements FlutterPlugin, MethodCallHan
         // ArkUI creates the surface asynchronously, so the reply is deferred
         // until the XComponent actually has one, or null if it never will.
         view.awaitSurfaceId()
-          .then((surfaceId: string | null) => result.success(surfaceId))
+          .then((surfaceId: string | null) => {
+            if (surfaceId == null) {
+              result.success(null);
+              return;
+            }
+            const geometry: SurfaceGeometry = view.getGeometry();
+            const data: Map<string, string> = new Map();
+            data.set('surfaceId', surfaceId);
+            data.set('width', geometry.width.toString());
+            data.set('height', geometry.height.toString());
+            result.success(data);
+          })
           .catch((e: Error) => result.error("unavailable", `${e}`, null));
         break;
       }
