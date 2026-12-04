@@ -118,27 +118,28 @@ class NativePlayer extends PlatformPlayer {
         eofReached: _eofReached,
         pausedForCache: _pausedForCache,
         audioOutput: _currentAo,
-        voConfigured: _voConfigured,
-        hasAudio: state.tracks.audio.any(
-          (track) => track.id != 'auto' && track.id != 'no',
-        ),
-        hasVideo: state.tracks.video.any(
-          (track) => track.id != 'auto' && track.id != 'no',
-        ),
+        videoOutputIsPlaceholder: _videoOutputIsPlaceholder,
+        videoConfigured: _voConfigured,
+        hasAudio: _hasAudio,
+        hasVideo: _hasVideo,
         audioSelected: state.track.audio.id,
         videoSelected: state.track.video.id,
       ),
       command: _command,
       setProperty: _setPropertyString,
       log: (message) {
+        // Routed at 'error' level on purpose: applications typically only
+        // subscribe to [Player.stream.error], so a 'warn' entry would make
+        // every recovery invisible in the field — which is exactly what made
+        // these failures impossible to diagnose from user reports.
+        final text = '[guard] $message';
         if (!logController.isClosed) {
           logController.add(
-            PlayerLog(
-              prefix: 'media_kit',
-              level: 'warn',
-              text: '[guard] $message',
-            ),
+            PlayerLog(prefix: 'media_kit', level: 'error', text: text),
           );
+        }
+        if (!errorController.isClosed) {
+          errorController.add(text);
         }
       },
       // A track the caller picked is never replaced: only a selection the core
@@ -169,6 +170,25 @@ class NativePlayer extends PlatformPlayer {
   /// `idle-active`: true when no media is loaded at all.
   bool _idleActive = true;
 
+  /// Whether the media carries at least one audio track.
+  ///
+  /// Kept separately from [state.tracks] because the end-of-file handler
+  /// replaces that with an empty [Tracks], which would make a media that does
+  /// have tracks look like one that does not.
+  bool _hasAudio = false;
+
+  /// Whether the media carries at least one video track.
+  bool _hasVideo = false;
+
+  /// Whether the video output is configured with mpv's placeholder frame.
+  ///
+  /// `--force-window=yes` makes mpv reconfigure the output with a 960x540 RGBA
+  /// stand-in right after a video chain fails, so `vo-configured` goes back to
+  /// true and the parameters look merely "not decoded yet". The stand-in is what
+  /// `video-out-params` describes, and it is the only way to tell a broken
+  /// video output from a working one that has not produced a frame.
+  bool _videoOutputIsPlaceholder = false;
+
   /// Clears the end-of-media flags after a recovery seek.
   ///
   /// An end-of-file condition sets both `eof-reached` in mpv and [state]
@@ -193,6 +213,12 @@ class NativePlayer extends PlatformPlayer {
     if (isPlayingStateChangeAllowed && !playingController.isClosed) {
       playingController.add(true);
     }
+  }
+
+  /// Drops any recovery backoff earned while the app was in the background.
+  @override
+  void didEnterForeground() {
+    _ohosGuard?.resume();
   }
 
   /// Disposes the [Player] instance & releases the resources.
@@ -314,6 +340,9 @@ class NativePlayer extends PlatformPlayer {
       _pausedForCache = false;
       _currentAo = '';
       _voConfigured = true;
+      _hasAudio = false;
+      _hasVideo = false;
+      _videoOutputIsPlaceholder = false;
       _ohosGuard?.reset();
 
       // Enter paused state.
@@ -1388,6 +1417,16 @@ class NativePlayer extends PlatformPlayer {
     // freezes the entire application (measured 3.0-3.3s stalls right after
     // the video surface is created). The async API only queues the request on
     // mpv's playback thread and returns immediately.
+    // Record a deliberate track choice here rather than only in
+    // [setVideoTrack] / [setAudioTrack]: applications commonly drive the tracks
+    // through raw properties, and the playback guard must not treat those as a
+    // selection the core dropped.
+    if (property == 'aid') {
+      _trackSelectionChosen['audio'] = true;
+    } else if (property == 'vid') {
+      _trackSelectionChosen['video'] = true;
+    }
+
     if (configuration.async) {
       await _setPropertyString(property, value);
       return;
@@ -1759,6 +1798,36 @@ class NativePlayer extends PlatformPlayer {
         // feed it again, and the chain stays an empty shell.
         _voConfigured = prop.ref.data.cast<Int8>().value == 1;
       }
+      if (prop.ref.name.cast<Utf8>().toDartString() == 'video-out-params' &&
+          prop.ref.format == generated.mpv_format.MPV_FORMAT_NODE) {
+        // mpv reconfigures the output with a 960x540 RGBA stand-in as soon as a
+        // video chain is torn down (`--force-window=yes`), which makes
+        // `vo-configured` true again. Detecting that stand-in is the only way
+        // to notice a dead video output from the outside; a real frame always
+        // carries the decoded pixel format and the media's own size.
+        final node = prop.ref.data.cast<generated.mpv_node>().ref;
+        int? w;
+        int? h;
+        bool hasPixelFormat = false;
+        if (node.format == generated.mpv_format.MPV_FORMAT_NODE_MAP) {
+          final map = node.u.list.ref;
+          for (int i = 0; i < map.num; i++) {
+            final key = map.keys[i].cast<Utf8>().toDartString();
+            final value = map.values[i];
+            if (key == 'w' &&
+                value.format == generated.mpv_format.MPV_FORMAT_INT64) {
+              w = value.u.int64;
+            } else if (key == 'h' &&
+                value.format == generated.mpv_format.MPV_FORMAT_INT64) {
+              h = value.u.int64;
+            } else if (key == 'pixelformat' &&
+                value.format == generated.mpv_format.MPV_FORMAT_STRING) {
+              hasPixelFormat = true;
+            }
+          }
+        }
+        _videoOutputIsPlaceholder = !hasPixelFormat && w == 960 && h == 540;
+      }
       if (prop.ref.name.cast<Utf8>().toDartString() == 'demuxer-cache-time' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_DOUBLE) {
         final buffer = Duration(
@@ -2124,6 +2193,16 @@ class NativePlayer extends PlatformPlayer {
           if (!tracksController.isClosed) {
             tracksController.add(state.tracks);
           }
+
+          // Recorded here, where the real track list is available: the
+          // end-of-file handler replaces [state.tracks] with an empty one, so it
+          // cannot be the source for "does this media have audio/video".
+          _hasAudio = audio.any(
+            (track) => track.id != 'auto' && track.id != 'no',
+          );
+          _hasVideo = video.any(
+            (track) => track.id != 'auto' && track.id != 'no',
+          );
         }
       }
       if (prop.ref.name.cast<Utf8>().toDartString() == 'sub-text' &&
@@ -2757,6 +2836,7 @@ class NativePlayer extends PlatformPlayer {
         // like an unavailable parameter from the outside.
         'current-ao': generated.mpv_format.MPV_FORMAT_NODE,
         'vo-configured': generated.mpv_format.MPV_FORMAT_FLAG,
+        'video-out-params': generated.mpv_format.MPV_FORMAT_NODE,
         'sub-text': generated.mpv_format.MPV_FORMAT_NODE,
         'secondary-sub-text': generated.mpv_format.MPV_FORMAT_NODE,
       }.forEach(
