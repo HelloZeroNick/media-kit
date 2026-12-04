@@ -282,6 +282,12 @@ class VideoState extends State<Video> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Tell the player the app is visible again, whether or not this widget
+    // pauses on background: output recovery is unrelated to the pause policy,
+    // and the conditions a recovery waits for only change on this transition.
+    if (state == AppLifecycleState.resumed) {
+      widget.controller.player.didEnterForeground();
+    }
     if (widget.pauseUponEnteringBackgroundMode) {
       if ([
         AppLifecycleState.paused,

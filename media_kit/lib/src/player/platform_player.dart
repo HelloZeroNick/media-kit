@@ -191,6 +191,18 @@ abstract class PlatformPlayer {
     );
   }
 
+  /// Notifies the player that the application is visible again.
+  ///
+  /// Platforms that recover from output loss use this to drop any recovery
+  /// backoff earned while the app was in the background: the conditions the
+  /// recovery was waiting for (audio focus, a suspended process, a frozen
+  /// socket) have just changed, so retrying immediately is what is wanted.
+  ///
+  /// Safe to call on every foreground transition; a platform without such
+  /// recoveries ignores it. Also invoked automatically by `media_kit_video` when
+  /// a [Video] widget observes the lifecycle change.
+  void didEnterForeground() {}
+
   Future<void> add(Media media) {
     throw UnimplementedError(
       '[PlatformPlayer.add] is not implemented',

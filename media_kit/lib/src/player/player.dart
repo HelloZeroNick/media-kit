@@ -204,6 +204,16 @@ class Player {
     return platform?.playOrPause();
   }
 
+  /// Notifies the [Player] that the application became visible again.
+  ///
+  /// Platforms that can lose their outputs recover from it; this drops the
+  /// recovery backoff earned while the app was in the background so the next
+  /// attempt happens right away instead of waiting out a delay that was tuned
+  /// for a retry loop. Safe to call on every foreground transition.
+  void didEnterForeground() {
+    return platform?.didEnterForeground();
+  }
+
   /// Appends a [Media] to the [Player]'s playlist.
   Future<void> add(Media media) async {
     return platform?.add(media);

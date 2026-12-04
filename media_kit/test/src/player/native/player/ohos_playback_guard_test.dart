@@ -7,23 +7,29 @@ import 'package:media_kit/src/player/native/player/ohos_playback_guard.dart';
 /// Records everything the guard asks the player to do.
 class _Recorder {
   final List<List<String>> commands = [];
-  final Map<String, String> properties = {};
+  final List<MapEntry<String, String>> writes = [];
   final List<String> logs = [];
   int seekRecovered = 0;
 
   Future<void> command(List<String> args) async => commands.add(args);
   Future<void> setProperty(String name, String value) async =>
-      properties[name] = value;
+      writes.add(MapEntry(name, value));
   void log(String message) => logs.add(message);
 
-  /// Commands that are a seek, with the position they target.
+  /// Positions targeted by the seeks that were issued.
   List<String> get seeks => commands
       .where((command) => command.isNotEmpty && command.first == 'seek')
       .map((command) => command[1])
       .toList();
+
+  /// Values written to [name], in order.
+  List<String> written(String name) => writes
+      .where((write) => write.key == name)
+      .map((write) => write.value)
+      .toList();
 }
 
-/// A snapshot with sane defaults for a file that is playing normally.
+/// A snapshot for a video-with-audio stream that plays normally.
 OhosPlaybackSnapshot _snapshot({
   bool idle = false,
   bool playing = true,
@@ -33,7 +39,8 @@ OhosPlaybackSnapshot _snapshot({
   bool eofReached = false,
   bool pausedForCache = false,
   String audioOutput = 'ohaudio',
-  bool voConfigured = true,
+  bool videoOutputIsPlaceholder = false,
+  bool videoConfigured = true,
   bool hasAudio = true,
   bool hasVideo = true,
   String audioSelected = '1',
@@ -48,25 +55,23 @@ OhosPlaybackSnapshot _snapshot({
       eofReached: eofReached,
       pausedForCache: pausedForCache,
       audioOutput: audioOutput,
-      voConfigured: voConfigured,
+      videoOutputIsPlaceholder: videoOutputIsPlaceholder,
+      videoConfigured: videoConfigured,
       hasAudio: hasAudio,
       hasVideo: hasVideo,
       audioSelected: audioSelected,
       videoSelected: videoSelected,
     );
 
-void main() {
-  /// Runs the guard against [snapshots] for one tick each, in order.
-  Future<_Recorder> run(
-    List<OhosPlaybackSnapshot> snapshots, {
-    bool audioChosen = false,
-    bool videoChosen = false,
-  }) async {
-    final recorder = _Recorder();
-    var index = 0;
-    final guard = OhosPlaybackGuard(
-      snapshot: () =>
-          snapshots[index < snapshots.length ? index : snapshots.length - 1],
+/// Drives the guard with a clock that advances once per tick, so backoff is
+/// observable without the test waiting for it.
+class _Harness {
+  _Harness({
+    this.audioChosen = false,
+    this.videoChosen = false,
+  }) {
+    guard = OhosPlaybackGuard(
+      snapshot: () => current,
       command: recorder.command,
       setProperty: recorder.setProperty,
       log: recorder.log,
@@ -74,202 +79,315 @@ void main() {
       videoChosenByUser: () => videoChosen,
       disposed: () => false,
       onSeekRecovered: () => recorder.seekRecovered++,
+      tick: const Duration(seconds: 2),
+      now: () => clock,
     );
-    // One check per snapshot, in order: the guard is stateful across ticks and
-    // several of its recoveries depend on a run of consecutive observations.
-    for (index = 0; index < snapshots.length; index++) {
-      await guard.debugTick();
-    }
-    guard.stop();
-    return recorder;
   }
 
-  test('does nothing while playback progresses', () async {
-    final recorder = await run([
-      _snapshot(position: const Duration(seconds: 10)),
-      _snapshot(position: const Duration(seconds: 11)),
-      _snapshot(position: const Duration(seconds: 12)),
-      _snapshot(position: const Duration(seconds: 13)),
-      _snapshot(position: const Duration(seconds: 14)),
-      _snapshot(position: const Duration(seconds: 15)),
-    ]);
-    expect(recorder.commands, isEmpty);
-    expect(recorder.properties, isEmpty);
+  final bool audioChosen;
+  final bool videoChosen;
+
+  late final OhosPlaybackGuard guard;
+  final _Recorder recorder = _Recorder();
+
+  /// State reported to the guard on the next tick.
+  OhosPlaybackSnapshot current = _snapshot();
+
+  DateTime clock = DateTime(2026, 1, 1, 12);
+
+  /// Runs [ticks] checks with [snapshot] reported each time.
+  Future<void> run(OhosPlaybackSnapshot snapshot, int ticks) async {
+    current = snapshot;
+    for (int i = 0; i < ticks; i++) {
+      await guard.debugTick();
+      clock = clock.add(const Duration(seconds: 2));
+    }
+  }
+}
+
+void main() {
+  group('healthy playback', () {
+    test('does nothing while the position advances', () async {
+      final harness = _Harness();
+      for (int i = 0; i < 12; i++) {
+        await harness.run(_snapshot(position: Duration(seconds: 10 + i)), 1);
+      }
+      expect(harness.recorder.commands, isEmpty);
+      expect(harness.recorder.writes, isEmpty);
+    });
+
+    test('does nothing in the idle state', () async {
+      final harness = _Harness();
+      await harness.run(_snapshot(idle: true), 12);
+      expect(harness.recorder.commands, isEmpty);
+      expect(harness.recorder.writes, isEmpty);
+    });
+
+    test('does nothing while the caller has paused', () async {
+      final harness = _Harness();
+      await harness.run(
+        _snapshot(playing: false, position: const Duration(seconds: 30)),
+        12,
+      );
+      expect(harness.recorder.commands, isEmpty);
+    });
+
+    test('does nothing while the cache is buffering', () async {
+      final harness = _Harness();
+      await harness.run(
+        _snapshot(pausedForCache: true, position: const Duration(seconds: 30)),
+        12,
+      );
+      expect(harness.recorder.commands, isEmpty);
+    });
   });
 
-  test('seeks in place when the position stops moving', () async {
-    final recorder = await run([
-      _snapshot(position: const Duration(seconds: 30)),
-      _snapshot(position: const Duration(seconds: 30)),
-      _snapshot(position: const Duration(seconds: 30)),
-      _snapshot(position: const Duration(seconds: 30)),
-      _snapshot(position: const Duration(seconds: 30)),
-      _snapshot(position: const Duration(seconds: 30)),
-      _snapshot(position: const Duration(seconds: 30)),
-      _snapshot(position: const Duration(seconds: 30)),
-      _snapshot(position: const Duration(seconds: 30)),
-    ]);
-    expect(recorder.seeks, isNotEmpty);
-    expect(recorder.seeks.first, '30.000');
+  group('audio recovery', () {
+    test('reselects a dropped audio track through an intermediate "no"',
+        () async {
+      // mpv stores "auto" in the track option when it drops a track, so a
+      // single write of "auto" is silently ignored by the option layer; the
+      // write has to change the stored value to take effect.
+      final harness = _Harness();
+      await harness.run(
+        _snapshot(
+          position: const Duration(seconds: 30),
+          audioOutput: '',
+          audioSelected: 'no',
+        ),
+        6,
+      );
+      // Exactly the two-step sequence, then it backs off and repeats.
+      expect(harness.recorder.written('aid').take(2), ['no', 'auto']);
+    });
+
+    test('reloads instead when an audio output survived the track loss',
+        () async {
+      final harness = _Harness();
+      await harness.run(
+        _snapshot(
+          position: const Duration(seconds: 30),
+          audioOutput: 'ohaudio',
+          audioSelected: 'no',
+        ),
+        6,
+      );
+      expect(harness.recorder.commands.first, ['ao-reload']);
+      expect(harness.recorder.written('aid'), isEmpty);
+    });
+
+    test('never touches a media without an audio track', () async {
+      final harness = _Harness();
+      await harness.run(
+        _snapshot(
+          position: const Duration(seconds: 30),
+          audioOutput: '',
+          hasAudio: false,
+          audioSelected: 'no',
+        ),
+        12,
+      );
+      expect(harness.recorder.written('aid'), isEmpty);
+    });
+
+    test('never overrides an audio track the caller selected', () async {
+      final harness = _Harness(audioChosen: true);
+      await harness.run(
+        _snapshot(
+          position: const Duration(seconds: 30),
+          audioOutput: '',
+          audioSelected: 'no',
+        ),
+        12,
+      );
+      expect(harness.recorder.written('aid'), isEmpty);
+    });
+
+    test('reloads an output that fell back to the null driver', () async {
+      final harness = _Harness();
+      await harness.run(
+        _snapshot(position: const Duration(seconds: 30), audioOutput: 'null'),
+        6,
+      );
+      expect(harness.recorder.commands.first, ['ao-reload']);
+    });
+
+    test('never reloads the null driver for a media without audio', () async {
+      final harness = _Harness();
+      await harness.run(
+        _snapshot(
+          position: const Duration(seconds: 30),
+          audioOutput: 'null',
+          hasAudio: false,
+        ),
+        12,
+      );
+      // The position not moving may still be repaired with a seek; what must
+      // never happen is the audio output being reloaded for audio that is not
+      // there.
+      expect(harness.recorder.commands.where((c) => c.first == 'ao-reload'),
+          isEmpty);
+    });
   });
 
-  test('seeks back from an end of file that arrives early', () async {
-    final recorder = await run([
-      _snapshot(
-        playing: false,
-        completed: true,
-        position: const Duration(seconds: 120),
-        duration: const Duration(minutes: 10),
-        eofReached: true,
-      ),
-      _snapshot(
-        playing: false,
-        completed: true,
-        position: const Duration(seconds: 120),
-        duration: const Duration(minutes: 10),
-        eofReached: true,
-      ),
-    ]);
-    expect(recorder.seeks, ['120.000']);
-    // The caller-visible "completed" has to be undone, or the UI stays on its
-    // finished screen while playback runs.
-    expect(recorder.seekRecovered, 1);
+  group('video recovery', () {
+    test('reselects a dropped video track through an intermediate "no"',
+        () async {
+      final harness = _Harness();
+      await harness.run(
+        _snapshot(
+          position: const Duration(seconds: 30),
+          videoOutputIsPlaceholder: true,
+        ),
+        6,
+      );
+      expect(harness.recorder.written('vid').take(2), ['no', 'auto']);
+    });
+
+    test('treats an unconfigured output the same way', () async {
+      final harness = _Harness();
+      await harness.run(
+        _snapshot(
+          position: const Duration(seconds: 30),
+          videoConfigured: false,
+        ),
+        6,
+      );
+      expect(harness.recorder.written('vid').take(2), ['no', 'auto']);
+    });
+
+    test('never touches a media without a video track', () async {
+      // The pure-audio case: the output legitimately runs on mpv's placeholder
+      // window, so reselecting a video track would be wrong.
+      final harness = _Harness();
+      await harness.run(
+        _snapshot(
+          position: const Duration(seconds: 30),
+          hasVideo: false,
+          videoOutputIsPlaceholder: true,
+          videoSelected: 'no',
+        ),
+        12,
+      );
+      expect(harness.recorder.written('vid'), isEmpty);
+    });
+
+    test('never overrides a video track the caller selected', () async {
+      final harness = _Harness(videoChosen: true);
+      await harness.run(
+        _snapshot(
+          position: const Duration(seconds: 30),
+          videoOutputIsPlaceholder: true,
+        ),
+        12,
+      );
+      expect(harness.recorder.written('vid'), isEmpty);
+    });
+
+    test('waits before repairing what may be a normal start', () async {
+      // The placeholder output and an unconfigured one are both briefly true
+      // during a normal start; acting immediately would restart video on every
+      // open.
+      final harness = _Harness();
+      await harness.run(_snapshot(videoConfigured: false), 2);
+      expect(harness.recorder.written('vid'), isEmpty);
+    });
   });
 
-  test('does not fight a media that really ended', () async {
-    final recorder = await run([
-      _snapshot(
-        playing: false,
-        completed: true,
-        position: const Duration(minutes: 10),
-        duration: const Duration(minutes: 10),
-        eofReached: true,
-      ),
-      _snapshot(
-        playing: false,
-        completed: true,
-        position: const Duration(minutes: 10),
-        duration: const Duration(minutes: 10),
-        eofReached: true,
-      ),
-      _snapshot(
-        playing: false,
-        completed: true,
-        position: const Duration(minutes: 10),
-        duration: const Duration(minutes: 10),
-        eofReached: true,
-      ),
-    ]);
-    expect(recorder.commands, isEmpty);
-    expect(recorder.seekRecovered, 0);
-  });
-
-  test('reselects a dropped audio track when no output exists', () async {
-    final recorder = await run([
-      _snapshot(audioOutput: '', audioSelected: 'no'),
-      _snapshot(audioOutput: '', audioSelected: 'no'),
-    ]);
-    expect(recorder.properties['aid'], 'auto');
-    expect(recorder.commands, isEmpty);
-  });
-
-  test('reloads the audio output when the track is gone but the output is not',
-      () async {
-    final recorder = await run([
-      _snapshot(audioOutput: 'ohaudio', audioSelected: 'no'),
-      _snapshot(audioOutput: 'ohaudio', audioSelected: 'no'),
-    ]);
-    expect(recorder.commands, [
-      ['ao-reload']
-    ]);
-    expect(recorder.properties, isEmpty);
-  });
-
-  test('never overrides an audio track the caller selected', () async {
-    final recorder = await run(
-      [
-        _snapshot(audioOutput: '', audioSelected: 'no'),
-        _snapshot(audioOutput: '', audioSelected: 'no'),
-        _snapshot(audioOutput: '', audioSelected: 'no'),
-      ],
-      audioChosen: true,
-    );
-    expect(recorder.properties, isEmpty);
-    expect(recorder.commands, isEmpty);
-  });
-
-  test('reloads an audio output that fell back to null', () async {
-    final recorder = await run([
-      _snapshot(audioOutput: 'null'),
-      _snapshot(audioOutput: 'null'),
-      _snapshot(audioOutput: 'null'),
-    ]);
-    expect(recorder.commands, [
-      ['ao-reload']
-    ]);
-  });
-
-  test('reselects the video track when the output never configured', () async {
-    final recorder = await run([
-      _snapshot(voConfigured: false, videoSelected: 'no'),
-      _snapshot(voConfigured: false, videoSelected: 'no'),
-      _snapshot(voConfigured: false, videoSelected: 'no'),
-    ]);
-    expect(recorder.properties['vid'], 'auto');
-  });
-
-  test('leaves a configured video output alone', () async {
-    final recorder = await run([
-      _snapshot(voConfigured: true, videoSelected: 'no'),
-      _snapshot(voConfigured: true, videoSelected: 'no'),
-      _snapshot(voConfigured: true, videoSelected: 'no'),
-    ]);
-    expect(recorder.properties, isEmpty);
-  });
-
-  test('does nothing while the caller has paused', () async {
-    final recorder = await run([
-      _snapshot(playing: false, position: const Duration(seconds: 30)),
-      _snapshot(playing: false, position: const Duration(seconds: 30)),
-      _snapshot(playing: false, position: const Duration(seconds: 30)),
-      _snapshot(playing: false, position: const Duration(seconds: 30)),
-      _snapshot(playing: false, position: const Duration(seconds: 30)),
-      _snapshot(playing: false, position: const Duration(seconds: 30)),
-    ]);
-    expect(recorder.commands, isEmpty);
-  });
-
-  test('does nothing while the cache is buffering', () async {
-    final recorder = await run([
-      _snapshot(pausedForCache: true, position: const Duration(seconds: 30)),
-      _snapshot(pausedForCache: true, position: const Duration(seconds: 30)),
-      _snapshot(pausedForCache: true, position: const Duration(seconds: 30)),
-      _snapshot(pausedForCache: true, position: const Duration(seconds: 30)),
-      _snapshot(pausedForCache: true, position: const Duration(seconds: 30)),
-      _snapshot(pausedForCache: true, position: const Duration(seconds: 30)),
-    ]);
-    expect(recorder.commands, isEmpty);
-  });
-
-  test('does nothing in the idle state', () async {
-    final recorder = await run([_snapshot(idle: true), _snapshot(idle: true)]);
-    expect(recorder.commands, isEmpty);
-    expect(recorder.properties, isEmpty);
-  });
-
-  test('caps the attempts instead of spinning', () async {
-    final recorder = await run(
-      List<OhosPlaybackSnapshot>.generate(
-        40,
-        (_) => _snapshot(
+  group('end of file recovery', () {
+    test('seeks back from an end of file that arrives early', () async {
+      final harness = _Harness();
+      await harness.run(
+        _snapshot(
           playing: false,
           completed: true,
           position: const Duration(seconds: 120),
           duration: const Duration(minutes: 10),
           eofReached: true,
         ),
-      ),
-    );
-    expect(recorder.seeks.length, lessThanOrEqualTo(3));
+        3,
+      );
+      expect(harness.recorder.seeks, ['120.000']);
+      expect(harness.recorder.seekRecovered, 1);
+    });
+
+    test('does not fight a media that really ended', () async {
+      final harness = _Harness();
+      await harness.run(
+        _snapshot(
+          playing: false,
+          completed: true,
+          position: const Duration(minutes: 10),
+          duration: const Duration(minutes: 10),
+          eofReached: true,
+        ),
+        12,
+      );
+      expect(harness.recorder.commands, isEmpty);
+      expect(harness.recorder.seekRecovered, 0);
+    });
+
+    test('does not seek when the duration is unknown', () async {
+      // Live streams report no duration; an end of file there is not early.
+      final harness = _Harness();
+      await harness.run(
+        _snapshot(
+          playing: false,
+          completed: true,
+          position: const Duration(seconds: 120),
+          duration: Duration.zero,
+          eofReached: true,
+        ),
+        12,
+      );
+      expect(harness.recorder.commands, isEmpty);
+    });
+  });
+
+  group('stall recovery', () {
+    test('seeks in place when the position stops moving', () async {
+      final harness = _Harness();
+      await harness.run(
+        _snapshot(position: const Duration(seconds: 30)),
+        14,
+      );
+      expect(harness.recorder.seeks, isNotEmpty);
+      expect(harness.recorder.seeks.first, '30.000');
+    });
+
+    test('backs off instead of spinning', () async {
+      final harness = _Harness();
+      // Four minutes of ticks.
+      await harness.run(_snapshot(position: const Duration(seconds: 30)), 120);
+      final int seeks = harness.recorder.seeks.length;
+      expect(seeks, greaterThan(1));
+      expect(seeks, lessThan(10));
+    });
+
+    test('keeps retrying past the old three-attempt cap', () async {
+      final harness = _Harness();
+      // The previous fixed cap gave up after ~40s, long before a user returns
+      // from a backgrounded app.
+      await harness.run(_snapshot(position: const Duration(seconds: 30)), 300);
+      expect(harness.recorder.seeks.length, greaterThan(3));
+    });
+
+    test('does not treat an unknown position as a stall', () async {
+      final harness = _Harness();
+      await harness.run(
+        _snapshot(position: Duration.zero, duration: Duration.zero),
+        14,
+      );
+      expect(harness.recorder.commands, isEmpty);
+    });
+
+    test('resumes the budget when the app returns to the foreground', () async {
+      final harness = _Harness();
+      await harness.run(_snapshot(position: const Duration(seconds: 30)), 60);
+      final int before = harness.recorder.seeks.length;
+      harness.guard.resume();
+      await harness.run(_snapshot(position: const Duration(seconds: 30)), 30);
+      expect(harness.recorder.seeks.length, greaterThan(before));
+    });
   });
 }
