@@ -35,6 +35,20 @@ export interface SurfaceGeometry {
 export type SurfaceReplacedListener = (viewId: number, surfaceId: string, width: number, height: number) => void;
 
 /**
+ * Called when a view's XComponent surface goes away while the Dart side still
+ * believes it owns the video output.
+ *
+ * A colour mode change rebuilds the node and reports the replacement surface
+ * through [SurfaceReplacedListener], so that case is covered. This one is for a
+ * surface that is destroyed with no replacement in sight — the view is being
+ * torn down by an animation, a route change or an application-level layout
+ * switch. Nothing rebinds mpv afterwards, so the Dart side has to hand the
+ * output to whatever view is still mounted; without this the picture stays
+ * black while audio keeps playing.
+ */
+export type SurfaceDestroyedListener = (viewId: number, surfaceId: string) => void;
+
+/**
  * XComponent controller that forwards surface lifecycle to the owning
  * [MediaKitVideoPlatformView].
  *
@@ -132,11 +146,17 @@ export class MediaKitVideoPlatformView extends PlatformView {
   // would sit on a held-back video output until its timeout fires.
   private deliveredSized: boolean = false;
   private onSurfaceReplaced: SurfaceReplacedListener;
+  private onSurfaceGone: SurfaceDestroyedListener;
 
-  constructor(viewId: number, onSurfaceReplaced: SurfaceReplacedListener) {
+  constructor(
+    viewId: number,
+    onSurfaceReplaced: SurfaceReplacedListener,
+    onSurfaceDestroyed: SurfaceDestroyedListener
+  ) {
     super();
     this.viewId = viewId;
     this.onSurfaceReplaced = onSurfaceReplaced;
+    this.onSurfaceGone = onSurfaceDestroyed;
     this.controller = new MediaKitXComponentController(this);
   }
 
@@ -217,9 +237,28 @@ export class MediaKitVideoPlatformView extends PlatformView {
   onSurfaceDestroyed(surfaceId: string): void {
     // A rebuild may report the new surface before the old one is destroyed;
     // only forget the surface that actually went away.
-    if (this.surfaceId === surfaceId) {
-      this.surfaceId = '';
+    if (this.surfaceId !== surfaceId) {
+      return;
     }
+    this.surfaceId = '';
+    // A colour mode change destroys the old surface and creates a new one for
+    // the same view, and the two callbacks are not ordered. Reporting the
+    // destruction straight away would make the Dart side hand the video output
+    // to another view — or tear this one down — a moment before the replacement
+    // arrives. Confirm on the next turn of the loop that nothing came back.
+    setTimeout(() => {
+      if (this.surfaceId.length > 0) {
+        // Rebuilt: the new surface was reported, nothing was lost.
+        return;
+      }
+      if (this.deliveredSurfaceId !== surfaceId) {
+        // Either never handed to the Dart side, or already superseded.
+        return;
+      }
+      this.deliveredSurfaceId = '';
+      this.deliveredSized = false;
+      this.onSurfaceGone(this.viewId, surfaceId);
+    }, 0);
   }
 
   /**
@@ -268,15 +307,20 @@ export class MediaKitVideoPlatformViewFactory extends PlatformViewFactory {
   // ID that the Dart side knows about.
   private views: Map<number, MediaKitVideoPlatformView> = new Map();
   private onSurfaceReplaced: SurfaceReplacedListener;
+  private onSurfaceGone: SurfaceDestroyedListener;
 
-  constructor(onSurfaceReplaced: SurfaceReplacedListener) {
+  constructor(
+    onSurfaceReplaced: SurfaceReplacedListener,
+    onSurfaceDestroyed: SurfaceDestroyedListener
+  ) {
     super(StandardMessageCodec.INSTANCE);
     this.onSurfaceReplaced = onSurfaceReplaced;
+    this.onSurfaceGone = onSurfaceDestroyed;
   }
 
   create(context: common.Context, viewId: number, args: Any): PlatformView {
     Log.i(TAG, `create: ${viewId}`);
-    const view = new MediaKitVideoPlatformView(viewId, this.onSurfaceReplaced);
+    const view = new MediaKitVideoPlatformView(viewId, this.onSurfaceReplaced, this.onSurfaceGone);
     this.views.set(viewId, view);
     return view;
   }

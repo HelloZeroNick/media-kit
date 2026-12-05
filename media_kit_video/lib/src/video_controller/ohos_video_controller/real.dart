@@ -56,8 +56,27 @@ class OhosVideoController extends PlatformVideoController {
   /// [VideoControllerConfiguration.usePlatformView].
   bool get usePlatformView => configuration.usePlatformView;
 
+  /// Platform views currently mounted against this controller, oldest first.
+  ///
+  /// A controller can back more than one view at a time: an application may
+  /// render the same [Player] in two places, and on HarmonyOS the in-app
+  /// picture-in-picture overlay does exactly that — it mounts a second
+  /// [SimpleVideo] against the same controller while the page's [Video] is
+  /// still in the tree. Only one of them can own mpv's window at a time, so the
+  /// last entry is the bound one and the rest are parked.
+  ///
+  /// Keeping the whole list (rather than a single id) is what makes the
+  /// hand-back work: when the bound view goes away, the previous one is
+  /// re-pointed instead of leaving mpv with `vo=null` and no owner.
+  final List<int> _platformViews = <int>[];
+
+  /// Whether [_dispose] has run. Checked by [_waitForSurface], whose retry loop
+  /// can outlive the controller.
+  bool _disposed = false;
+
   /// Identifier of the platform view currently backing this controller.
-  int? _platformViewId;
+  int? get _platformViewId =>
+      _platformViews.isEmpty ? null : _platformViews.last;
 
   /// Cached `player.handle` for [_dispose], which runs after `Player.dispose`;
   /// the getter would assert on a disposed player. The address is stable for
@@ -557,7 +576,12 @@ class OhosVideoController extends PlatformVideoController {
   /// once the XComponent actually has one. Called by the [Video] widget after
   /// it has created the platform view.
   Future<void> attachPlatformView(int viewId) async {
-    if (!usePlatformView || _platformViewId == viewId) {
+    if (!usePlatformView) {
+      return;
+    }
+    // Re-attaching the view that is already bound is a no-op; attaching a
+    // different one makes it the bound view (see [_platformViews]).
+    if (_platformViewId == viewId) {
       return;
     }
 
@@ -566,7 +590,10 @@ class OhosVideoController extends PlatformVideoController {
       return;
     }
 
-    _platformViewId = viewId;
+    // Parked or not, this view is now the newest one and takes the window.
+    _platformViews
+      ..remove(viewId)
+      ..add(viewId);
     await _bindSurface(
       viewId,
       int.parse(data['surfaceId'].toString()),
@@ -587,8 +614,13 @@ class OhosVideoController extends PlatformVideoController {
       if (attempt > 0) {
         await Future<void>.delayed(_surfaceLookupDelay);
       }
-      if (_platformViewId != null && _platformViewId != viewId) {
-        // Detached, or another view took over: nothing left to attach.
+      // Only stop when the controller is being disposed: there is no view to
+      // hand the output to any more. A different view being bound is NOT a
+      // reason to give up — that is the normal state when a second widget
+      // mounts against the same controller (the in-app picture-in-picture
+      // overlay does this), and bailing out there is what used to leave the new
+      // view permanently black once the outgoing one released mpv's window.
+      if (_disposed) {
         return null;
       }
       try {
@@ -823,6 +855,19 @@ class OhosVideoController extends PlatformVideoController {
             }
           }
           break;
+        case 'PlatformView.SurfaceDestroyed':
+          // The XComponent went away without the Dart widget being disposed —
+          // an animation or a route change tearing the node down. Nothing will
+          // rebind mpv otherwise, so treat it as a detach: the next mounted
+          // view (or a rebuilt surface) takes over.
+          final arguments = call.arguments as Map;
+          final viewId = int.parse(arguments['viewId'].toString());
+          for (final controller in [..._controllers.values]) {
+            if (controller._platformViews.contains(viewId)) {
+              await controller.detachPlatformView(viewId: viewId);
+            }
+          }
+          break;
       }
     } catch (exception, stacktrace) {
       debugPrint(exception.toString());
@@ -830,26 +875,71 @@ class OhosVideoController extends PlatformVideoController {
     }
   }
 
-  /// Detaches and releases the platform view backing this controller.
+  /// Detaches and releases a platform view backing this controller.
   ///
   /// [viewId] scopes the detach to the view that is going away. Two widgets may
   /// own the same controller at once — the page player and, on HarmonyOS, the
-  /// in-app picture-in-picture overlay both render a [Video] against it — and
-  /// the outgoing one disposes *after* the incoming one has already attached.
+  /// in-app picture-in-picture overlay both render video against it — and the
+  /// outgoing one disposes *after* the incoming one has already attached.
   /// Without the scope the outgoing view would unbind the surface the incoming
   /// view just bound: mpv's `vo` and the `wid` property get cleared, and the
   /// video goes black until something rebinds it.
+  ///
+  /// The native view is only released when it is the one named by [viewId] (or
+  /// when no id is given, i.e. this is a full teardown). If other views are
+  /// still mounted, the newest of them is re-pointed at mpv instead of leaving
+  /// the output cleared — that is the hand-back the in-app picture-in-picture
+  /// overlay relies on to get its picture back when the page's view goes away,
+  /// and vice versa.
   Future<void> detachPlatformView({int? viewId}) async {
-    final attached = _platformViewId;
-    if (attached == null) {
+    // Nothing mounted: nothing to detach. On the texture path this is the
+    // normal state.
+    if (_platformViews.isEmpty) {
       return;
     }
-    // A different view has taken over since this one was mounted: leave it
-    // bound, and do not dispose the view that is still in the layer tree.
-    if (viewId != null && attached != viewId) {
+
+    final int released;
+    if (viewId == null) {
+      released = _platformViews.removeAt(_platformViews.length - 1);
+      _platformViews.clear();
+    } else {
+      if (!_platformViews.contains(viewId)) {
+        // Already gone, or never attached: leave the bound view alone.
+        return;
+      }
+      final wasBound = _platformViewId == viewId;
+      _platformViews.remove(viewId);
+      released = viewId;
+      if (!wasBound) {
+        // A parked view is going away; mpv is not looking at it, so there is
+        // nothing to re-point and the bound view keeps the window.
+        await _disposeNativeView(released);
+        return;
+      }
+    }
+
+    // The view mpv was rendering into is gone. Hand the output back to whatever
+    // is still mounted, newest first, instead of clearing it: with no view left
+    // there is nothing to hand back to, and the caller is expected to rebind
+    // (or the controller is being disposed).
+    final next = _platformViewId;
+    if (next != null) {
+      // Release the native view first: it must not keep holding a window that
+      // the output is about to be moved away from.
+      await _disposeNativeView(released);
+      final data = await _waitForSurface(next);
+      if (data != null) {
+        await _bindSurface(
+          next,
+          int.parse(data['surfaceId'].toString()),
+          width: int.tryParse(data['width']?.toString() ?? '') ?? 0,
+          height: int.tryParse(data['height']?.toString() ?? '') ?? 0,
+        );
+      }
       return;
     }
-    _platformViewId = null;
+
+    // Last view: clear the output, exactly as before.
     wid.value = null;
     // The pending activation belongs to the view that is going away.
     _pendingVo = null;
@@ -863,10 +953,15 @@ class OhosVideoController extends PlatformVideoController {
     if (!platform.setPropertyDuringDispose('vo', 'null')) {
       debugPrint('[PN][vc] detach: set vo=null failed');
     }
+    await _disposeNativeView(released);
+  }
+
+  /// Tells the native side to drop [viewId] from its factory.
+  Future<void> _disposeNativeView(int viewId) async {
     await _channel.invokeMethod(
       'PlatformView.Dispose',
       {
-        'viewId': attached.toString(),
+        'viewId': viewId.toString(),
       },
     );
   }
@@ -891,6 +986,7 @@ class OhosVideoController extends PlatformVideoController {
   Future<void> _dispose() async {
     final pnSw = Stopwatch()..start();
     debugPrint('[PN][vc] dispose begin');
+    _disposed = true;
     _pendingVo = null;
     // Timers must not fire into a controller whose surface is already gone:
     // they would write `ohos-surface-size` and `vo` against a released one.
