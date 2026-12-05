@@ -579,21 +579,38 @@ class OhosVideoController extends PlatformVideoController {
     if (!usePlatformView) {
       return;
     }
-    // Re-attaching the view that is already bound is a no-op; attaching a
-    // different one makes it the bound view (see [_platformViews]).
-    if (_platformViewId == viewId) {
+    // Already registered and mpv is already pointed at it: nothing to do.
+    //
+    // The check is on [_boundSurface] as well as the id, because a view is put
+    // in [_platformViews] *before* its surface is awaited — during that window
+    // it is the newest entry but no window has been bound yet, so a second
+    // attach for the same id must still bind it rather than return early.
+    if (_platformViewId == viewId && _boundSurface != null) {
       return;
     }
 
-    final data = await _waitForSurface(viewId);
-    if (data == null) {
-      return;
-    }
-
-    // Parked or not, this view is now the newest one and takes the window.
+    // Register the view before waiting for its surface. [_waitForSurface] can
+    // take a few hundred milliseconds (ArkUI creates the surface
+    // asynchronously), and a detach landing in that window must find the view
+    // in the list — otherwise it has nothing to remove, the detach is silently
+    // dropped and the view stays registered here after it is gone.
     _platformViews
       ..remove(viewId)
       ..add(viewId);
+
+    final data = await _waitForSurface(viewId);
+    if (data == null) {
+      // No surface ever came up: the view is not usable, so it must not stay
+      // registered — the next detach would otherwise hand the output to it.
+      _platformViews.remove(viewId);
+      return;
+    }
+
+    // Detached while waiting: do not resurrect a view that is gone.
+    if (!_platformViews.contains(viewId)) {
+      return;
+    }
+
     await _bindSurface(
       viewId,
       int.parse(data['surfaceId'].toString()),
@@ -752,6 +769,18 @@ class OhosVideoController extends PlatformVideoController {
         return;
       }
 
+      if (_boundSurface == surface && _pendingVo != null) {
+        // Same surface, output created but still held back for geometry. A
+        // second bind for it must not run the teardown below again: `vo` is
+        // already null and the activation is armed, so all that is missing is
+        // the size that would let it fire.
+        if (sized) {
+          await _applyGeometry(width, height, bypassThrottle: true);
+          await _activatePendingVo();
+        }
+        return;
+      }
+
       // A different surface while an output is already running: what a dark
       // mode toggle does. `flutter_ohos` rebuilds every platform view's node on
       // a colour mode change, which replaces the XComponent and its surface
@@ -857,14 +886,19 @@ class OhosVideoController extends PlatformVideoController {
           break;
         case 'PlatformView.SurfaceDestroyed':
           // The XComponent went away without the Dart widget being disposed —
-          // an animation or a route change tearing the node down. Nothing will
-          // rebind mpv otherwise, so treat it as a detach: the next mounted
-          // view (or a rebuilt surface) takes over.
+          // an animation or a route change tearing the node down. Nothing would
+          // rebind mpv otherwise, so the output is handed to a surviving view.
+          //
+          // This must NOT dispose the native view: the Flutter widget may still
+          // be in the tree and simply be re-laid-out, in which case a new
+          // surface is created for the same viewId and reported through
+          // PlatformView.SurfaceChanged. Removing it from the plugin's factory
+          // here would make that report unresolvable.
           final arguments = call.arguments as Map;
           final viewId = int.parse(arguments['viewId'].toString());
           for (final controller in [..._controllers.values]) {
             if (controller._platformViews.contains(viewId)) {
-              await controller.detachPlatformView(viewId: viewId);
+              await controller._onSurfaceGone(viewId);
             }
           }
           break;
@@ -898,48 +932,71 @@ class OhosVideoController extends PlatformVideoController {
       return;
     }
 
-    final int released;
     if (viewId == null) {
-      released = _platformViews.removeAt(_platformViews.length - 1);
+      // Full teardown: every mounted view has to be released natively, not just
+      // the bound one, or the rest leak their XComponent and stay in the
+      // plugin's factory map.
+      final all = List<int>.from(_platformViews);
       _platformViews.clear();
-    } else {
-      if (!_platformViews.contains(viewId)) {
-        // Already gone, or never attached: leave the bound view alone.
-        return;
-      }
-      final wasBound = _platformViewId == viewId;
-      _platformViews.remove(viewId);
-      released = viewId;
-      if (!wasBound) {
-        // A parked view is going away; mpv is not looking at it, so there is
-        // nothing to re-point and the bound view keeps the window.
-        await _disposeNativeView(released);
-        return;
-      }
-    }
-
-    // The view mpv was rendering into is gone. Hand the output back to whatever
-    // is still mounted, newest first, instead of clearing it: with no view left
-    // there is nothing to hand back to, and the caller is expected to rebind
-    // (or the controller is being disposed).
-    final next = _platformViewId;
-    if (next != null) {
-      // Release the native view first: it must not keep holding a window that
-      // the output is about to be moved away from.
-      await _disposeNativeView(released);
-      final data = await _waitForSurface(next);
-      if (data != null) {
-        await _bindSurface(
-          next,
-          int.parse(data['surfaceId'].toString()),
-          width: int.tryParse(data['width']?.toString() ?? '') ?? 0,
-          height: int.tryParse(data['height']?.toString() ?? '') ?? 0,
-        );
+      _clearOutput();
+      for (final id in all) {
+        await _disposeNativeView(id);
       }
       return;
     }
 
-    // Last view: clear the output, exactly as before.
+    if (!_platformViews.contains(viewId)) {
+      // Already gone, or never attached: leave the bound view alone.
+      return;
+    }
+
+    final wasBound = _platformViewId == viewId;
+    _platformViews.remove(viewId);
+
+    if (!wasBound) {
+      // A parked view is going away; mpv is not looking at it, so there is
+      // nothing to re-point and the bound view keeps the window.
+      await _disposeNativeView(viewId);
+      return;
+    }
+
+    // The view mpv was rendering into is gone. Hand the output back to whatever
+    // is still mounted, newest first, instead of clearing it — that is what
+    // gets the picture back when the in-app picture-in-picture overlay closes
+    // and the page's view takes over again.
+    final next = _platformViewId;
+    if (next == null) {
+      // Last view: clear the output.
+      _clearOutput();
+      await _disposeNativeView(viewId);
+      return;
+    }
+
+    // Release the native view first: it must not keep holding a window that the
+    // output is about to be moved away from.
+    await _disposeNativeView(viewId);
+    final data = await _waitForSurface(next);
+    if (data == null) {
+      // The surviving view has no surface to bind to. Leave the output cleared
+      // rather than pointing mpv at nothing; a later attach or a surface report
+      // rebinds it.
+      _clearOutput();
+      return;
+    }
+    await _bindSurface(
+      next,
+      int.parse(data['surfaceId'].toString()),
+      width: int.tryParse(data['width']?.toString() ?? '') ?? 0,
+      height: int.tryParse(data['height']?.toString() ?? '') ?? 0,
+    );
+  }
+
+  /// Detaches mpv from the window it is rendering into, leaving no output.
+  ///
+  /// Uses the teardown-safe write: `Player.dispose()` has already flipped
+  /// `disposed = true` by the time release callbacks run, so the regular
+  /// [setProperty] would throw and the handshake would silently do nothing.
+  void _clearOutput() {
     wid.value = null;
     // The pending activation belongs to the view that is going away.
     _pendingVo = null;
@@ -947,13 +1004,11 @@ class OhosVideoController extends PlatformVideoController {
     _boundVo = null;
     _pendingVoTimeoutTimer?.cancel();
     _pendingVoTimeoutTimer = null;
-
-    // Same disposed-guard problem as in [_dispose]: a detach racing
-    // Player.dispose() must not lose the PlatformView.Dispose call below.
+    _geometryPendingTimer?.cancel();
+    _geometryPendingTimer = null;
     if (!platform.setPropertyDuringDispose('vo', 'null')) {
       debugPrint('[PN][vc] detach: set vo=null failed');
     }
-    await _disposeNativeView(released);
   }
 
   /// Tells the native side to drop [viewId] from its factory.
@@ -964,6 +1019,57 @@ class OhosVideoController extends PlatformVideoController {
         'viewId': viewId.toString(),
       },
     );
+  }
+
+  /// Handles a surface that went away for [viewId] without the view being
+  /// disposed on the Flutter side.
+  ///
+  /// Unlike [detachPlatformView] this keeps the view registered and does not
+  /// touch the native factory: the widget is still mounted and may come back
+  /// with a new surface for the same viewId (a re-layout, or a rebuild that
+  /// reports through `PlatformView.SurfaceChanged`). Only the output ownership
+  /// is reassigned, so the picture moves to a view that still has a window
+  /// instead of staying pointed at a destroyed one.
+  Future<void> _onSurfaceGone(int viewId) async {
+    if (!_platformViews.contains(viewId)) {
+      return;
+    }
+    if (_platformViewId != viewId) {
+      // A parked view lost its surface; mpv is not looking at it.
+      return;
+    }
+
+    // Drop the binding for the destroyed surface but keep the view registered.
+    _boundSurface = null;
+    _boundVo = null;
+    _pendingVo = null;
+    _pendingVoTimeoutTimer?.cancel();
+    _pendingVoTimeoutTimer = null;
+    _geometryPendingTimer?.cancel();
+    _geometryPendingTimer = null;
+
+    // Hand the picture to the newest other view that still exists.
+    final others = _platformViews.where((id) => id != viewId).toList();
+    for (final other in others.reversed) {
+      final data = await _waitForSurface(other);
+      if (data == null) {
+        continue;
+      }
+      _platformViews
+        ..remove(other)
+        ..add(other);
+      await _bindSurface(
+        other,
+        int.parse(data['surfaceId'].toString()),
+        width: int.tryParse(data['width']?.toString() ?? '') ?? 0,
+        height: int.tryParse(data['height']?.toString() ?? '') ?? 0,
+      );
+      return;
+    }
+
+    // Nothing else to render into: stop the output rather than leave mpv
+    // writing into a window that no longer exists.
+    _clearOutput();
   }
 
   /// Sets the required size of the video output.
