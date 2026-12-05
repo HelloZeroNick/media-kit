@@ -124,6 +124,13 @@ export class MediaKitVideoPlatformView extends PlatformView {
   // output against an unsized window.
   private width: number = 0;
   private height: number = 0;
+  // Whether the Dart side has already been given a usable geometry for
+  // [deliveredSurfaceId]. A rebuilt XComponent reports geometry only when it
+  // differs from the previous report, so without this a replacement surface
+  // that is the same size as the one it replaced would never have its size
+  // delivered: onSurfaceChanged() would suppress it as "unchanged" and mpv
+  // would sit on a held-back video output until its timeout fires.
+  private deliveredSized: boolean = false;
   private onSurfaceReplaced: SurfaceReplacedListener;
 
   constructor(viewId: number, onSurfaceReplaced: SurfaceReplacedListener) {
@@ -155,6 +162,10 @@ export class MediaKitVideoPlatformView extends PlatformView {
     this.pending = [];
     if (waiting.length > 0) {
       this.deliveredSurfaceId = surfaceId;
+      // The waiter reads the geometry right after this resolves; treat it as
+      // unsized so a later layout report is forwarded even when it repeats the
+      // numbers held here from an earlier surface.
+      this.deliveredSized = false;
       waiting.forEach((resolve: (surfaceId: string | null) => void) => resolve(surfaceId));
       return;
     }
@@ -164,6 +175,10 @@ export class MediaKitVideoPlatformView extends PlatformView {
       return;
     }
     this.deliveredSurfaceId = surfaceId;
+    // The geometry reported below may still be the previous surface's, so the
+    // size of this one counts as unknown until ArkUI lays it out. Marking it
+    // sized would make onSurfaceChanged() suppress the real report.
+    this.deliveredSized = false;
     this.onSurfaceReplaced(this.viewId, surfaceId, this.width, this.height);
   }
 
@@ -175,6 +190,9 @@ export class MediaKitVideoPlatformView extends PlatformView {
    *
    * A surface that is already in use is re-reported: the geometry may have
    * been 0 when it was handed over, and this is the first moment it is known.
+   * It is also re-reported when the surface it belongs to is one the Dart side
+   * has not been given a size for yet, which is what a rebuilt XComponent looks
+   * like when it comes back at the same size as its predecessor.
    */
   onSurfaceChanged(surfaceId: string, width: number, height: number): void {
     if (width <= 0 || height <= 0) {
@@ -189,9 +207,10 @@ export class MediaKitVideoPlatformView extends PlatformView {
     if (this.deliveredSurfaceId !== surfaceId) {
       return;
     }
-    if (!changed) {
+    if (!changed && this.deliveredSized) {
       return;
     }
+    this.deliveredSized = true;
     this.onSurfaceReplaced(this.viewId, surfaceId, width, height);
   }
 
@@ -211,6 +230,10 @@ export class MediaKitVideoPlatformView extends PlatformView {
   awaitSurfaceId(): Promise<string | null> {
     if (this.surfaceId.length > 0) {
       this.deliveredSurfaceId = this.surfaceId;
+      // The caller reads getGeometry() right after this resolves. That value
+      // may predate the surface, so its size does not count as delivered: a
+      // later report has to reach the Dart side even if the numbers repeat.
+      this.deliveredSized = false;
       return Promise.resolve(this.surfaceId);
     }
     return new Promise<string | null>((resolve: (surfaceId: string | null) => void) => {
@@ -234,6 +257,7 @@ export class MediaKitVideoPlatformView extends PlatformView {
     waiting.forEach((resolve: (surfaceId: string | null) => void) => resolve(null));
     this.surfaceId = '';
     this.deliveredSurfaceId = '';
+    this.deliveredSized = false;
     this.width = 0;
     this.height = 0;
   }
