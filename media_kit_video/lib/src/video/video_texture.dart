@@ -154,6 +154,12 @@ class VideoState extends State<Video> with WidgetsBindingObserver {
   late int? _height = widget.controller.player.state.height;
   late bool _visible = (_width ?? 0) > 0 && (_height ?? 0) > 0;
 
+  /// Pixel ratio used to turn the physical [VideoController.rect] into the vp
+  /// geometry a platform view is laid out with. Read in
+  /// [didChangeDependencies], which also re-runs when the ratio changes, so the
+  /// native node is resized along with the display.
+  double _devicePixelRatio = 1.0;
+
   bool _pauseDueToPauseUponEnteringBackgroundMode = false;
 
   // Public API:
@@ -212,6 +218,7 @@ class VideoState extends State<Video> with WidgetsBindingObserver {
 
   @override
   void didChangeDependencies() {
+    _devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
     videoViewParametersNotifier =
         media_kit_video_controls.VideoStateInheritedWidget.maybeOf(
               context,
@@ -420,16 +427,36 @@ class VideoState extends State<Video> with WidgetsBindingObserver {
                                     if ((id != null || usePlatformView) &&
                                         rect != null &&
                                         _visible) {
+                                      // [rect] is in physical pixels, and a
+                                      // [Texture] only needs it for its aspect
+                                      // ratio: whatever box it is given, the
+                                      // surrounding [FittedBox] scales it into
+                                      // place. A platform view is different —
+                                      // its box IS the native node's layout
+                                      // size in vp, so passing the physical
+                                      // size lays the XComponent out at
+                                      // `video pixels * devicePixelRatio`
+                                      // (13440x7560 for a 4K stream on a 3.5x
+                                      // panel) and hands the compositor a node
+                                      // far larger than the screen.
+                                      final double displayWidth =
+                                          usePlatformView
+                                              ? rect.width / _devicePixelRatio
+                                              : rect.width;
+                                      final double displayHeight =
+                                          usePlatformView
+                                              ? rect.height / _devicePixelRatio
+                                              : rect.height;
                                       return SizedBox(
                                         // Apply aspect ratio if provided.
                                         width:
                                             videoViewParameters.aspectRatio ==
                                                     null
-                                                ? rect.width
-                                                : rect.height *
+                                                ? displayWidth
+                                                : displayHeight *
                                                     videoViewParameters
                                                         .aspectRatio!,
-                                        height: rect.height,
+                                        height: displayHeight,
                                         child: Stack(
                                           children: [
                                             const SizedBox(),

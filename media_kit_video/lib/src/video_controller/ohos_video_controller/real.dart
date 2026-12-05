@@ -126,6 +126,131 @@ class OhosVideoController extends PlatformVideoController {
   /// downgraded — and no panel this ships to resolves past the cap anyway.
   static const int _maxSurfaceDimension = 4096;
 
+  /// Relative size change below which a new `videoParams` is ignored.
+  ///
+  /// Bitstreams routinely report slightly different `dw`/`dh` for what is
+  /// visually the same picture — anamorphic padding, coded-vs-display crops,
+  /// adaptive quality switches landing 1016x1920 next to 1080x1920. Every
+  /// accepted change is expensive in a way that is easy to miss: it writes
+  /// `ohos-surface-size`, which mpv turns into VOCTRL_EXTERNAL_RESIZE and a
+  /// full `ra_gl_ctx_resize()`, and it renegotiates the producer buffer pool.
+  /// A 2% band absorbs the jitter while still passing real mode changes (the
+  /// smallest meaningful step on this platform is 360p -> 480p, far above it).
+  static const double _surfaceSizeJitterTolerance = 0.02;
+
+  /// Minimum interval between two accepted size changes.
+  ///
+  /// Guards against a burst of `videoParams` during a quality switch or a
+  /// seek: the stream restarts and reports several sizes within a few hundred
+  /// milliseconds, and each one otherwise tears down and rebuilds the surface
+  /// chain. Latest-wins is preserved by keeping the event that arrives after
+  /// the window elapses; a pending trailing update is coalesced rather than
+  /// dropped, because dropping it can leave the surface at a stale size.
+  static const Duration _surfaceSizeThrottle = Duration(milliseconds: 250);
+
+  /// When the last size change was applied, for [_surfaceSizeThrottle].
+  DateTime? _lastSurfaceSizeAt;
+
+  /// A `videoParams` arrived inside the throttle window and still has to be
+  /// applied once it elapses.
+  Timer? _surfaceSizePendingTimer;
+
+  /// Size the surface is currently pinned to, or null before the first one.
+  /// Kept separately from [rect] so [ValueNotifier] assignment can be skipped
+  /// when nothing actually changed.
+  int? _appliedWidth;
+  int? _appliedHeight;
+
+  /// Geometry last forwarded for the platform view's own surface.
+  ///
+  /// Tracked apart from [_appliedWidth]/[_appliedHeight] because the two sizes
+  /// come from different sources: those two are the video's own resolution,
+  /// this pair is the XComponent's buffer geometry as ArkUI reports it.
+  int? _appliedGeometryWidth;
+  int? _appliedGeometryHeight;
+
+  /// A geometry report that arrived inside [_surfaceSizeThrottle] and still has
+  /// to be applied once the window elapses.
+  Timer? _geometryPendingTimer;
+
+  /// Pins the render surface to a size derived from [VideoParams].
+  ///
+  /// Split out of the [videoParams] listener so the throttle in
+  /// [_surfaceSizeThrottle] can replay a coalesced update through the same
+  /// path instead of duplicating the property writes.
+  Future<void> _applyVideoParamsSize(int width, int height, int rotate) async {
+
+    debugPrint(
+      '[PN][vc] surface size -> ${width}x$height rotate=$rotate',
+    );
+    final pnT0 = DateTime.now();
+
+    // A platform view has no Flutter texture to resize: the XComponent
+    // owns the surface. Its render size still has to be pinned, though.
+    // Under Flutter 3.44's hybrid composition the XComponent is laid out
+    // at the video's unscaled size times the device pixel ratio (e.g.
+    // 13440x7560 for a 4K stream) and scaled down by the compositor, so
+    // the window geometry mpv would otherwise read back is far past the
+    // per-axis surface limit and comes back clamped out of shape — a
+    // vertically squashed picture. Pinned, mpv sets the buffer geometry to
+    // this size itself and the compositor scales it into the view.
+    if (!usePlatformView) {
+      final handle = await player.handle;
+
+      final pnCallT0 = DateTime.now();
+      await _channel.invokeMethod(
+        'VideoOutputManager.SetSurfaceSize',
+        {
+          'handle': handle.toString(),
+          'width': width.toString(),
+          'height': height.toString(),
+        },
+      );
+      final pnCallDt = DateTime.now().difference(pnCallT0).inMilliseconds;
+      if (pnCallDt >= 8) {
+        debugPrint(
+          '[PN][vc] SetSurfaceSize returned ${width}x$height dt=$pnCallDt' 'ms',
+        );
+      }
+    }
+    await setProperties({
+      'ohos-surface-size': [width, height].join('x'),
+    });
+    // This write also sets the render geometry, so the platform-view geometry
+    // bookkeeping has to follow it. Otherwise a later layout report repeating
+    // this same size would pass [_applyGeometry]'s jitter band against a stale
+    // value and be written again.
+    _appliedGeometryWidth = width;
+    _appliedGeometryHeight = height;
+    // A coalesced layout report from before this pin describes the old size.
+    _geometryPendingTimer?.cancel();
+    _geometryPendingTimer = null;
+    debugPrint(
+      '[PN][vc] setProperties done ${width}x$height '
+      'dt=${DateTime.now().difference(pnT0).inMilliseconds}ms',
+    );
+
+    // Geometry is pinned now: activate the video output that create()
+    // held back because the surface had no size yet.
+    await _activatePendingVo();
+
+    rect.value = Rect.fromLTWH(
+      0.0,
+      0.0,
+      width.toDouble(),
+      height.toDouble(),
+    );
+
+    if (!waitUntilFirstFrameRenderedCompleter.isCompleted) {
+      waitUntilFirstFrameRenderedCompleter.complete();
+      debugPrint('[PN][vc] first frame ${width}x$height');
+    }
+
+    _appliedWidth = width;
+    _appliedHeight = height;
+    _lastSurfaceSizeAt = DateTime.now();
+  }
+
   /// Activates a video output that was held back waiting for geometry.
   ///
   /// Idempotent: whichever of the size report and the timeout gets here first
@@ -228,68 +353,44 @@ class OhosVideoController extends PlatformVideoController {
         }
 
         final isZero = width == 0 || height == 0;
-        final isSame = width == rect.value?.width.toInt() &&
-            height == rect.value?.height.toInt();
-        if (isZero || isSame) {
+        if (isZero) {
           return;
         }
 
-        debugPrint(
-          '[PN][vc] surface size -> ${width}x$height rotate=$rotate',
-        );
-        final pnT0 = DateTime.now();
-
-        // A platform view has no Flutter texture to resize: the XComponent
-        // owns the surface. Its render size still has to be pinned, though.
-        // Under Flutter 3.44's hybrid composition the XComponent is laid out
-        // at the video's unscaled size times the device pixel ratio (e.g.
-        // 13440x7560 for a 4K stream) and scaled down by the compositor, so
-        // the window geometry mpv would otherwise read back is far past the
-        // per-axis surface limit and comes back clamped out of shape — a
-        // vertically squashed picture. Pinned, mpv sets the buffer geometry to
-        // this size itself and the compositor scales it into the view.
-        if (!usePlatformView) {
-          final handle = await player.handle;
-
-          final pnCallT0 = DateTime.now();
-          await _channel.invokeMethod(
-            'VideoOutputManager.SetSurfaceSize',
-            {
-              'handle': handle.toString(),
-              'width': width.toString(),
-              'height': height.toString(),
-            },
-          );
-          final pnCallDt = DateTime.now().difference(pnCallT0).inMilliseconds;
-          if (pnCallDt >= 8) {
-            debugPrint(
-              '[PN][vc] SetSurfaceSize returned ${width}x$height dt=$pnCallDt' 'ms',
-            );
+        // Skip sub-jitter differences: see [_surfaceSizeJitterTolerance].
+        // Measured against the size actually pinned, not against [rect], so a
+        // pending or rejected update cannot desynchronise the two.
+        final appliedW = _appliedWidth;
+        final appliedH = _appliedHeight;
+        if (appliedW != null && appliedH != null) {
+          final dw = (width - appliedW).abs() / appliedW;
+          final dh = (height - appliedH).abs() / appliedH;
+          if (dw < _surfaceSizeJitterTolerance &&
+              dh < _surfaceSizeJitterTolerance) {
+            return;
           }
         }
-        await setProperties({
-          'ohos-surface-size': [width, height].join('x'),
-        });
-        debugPrint(
-          '[PN][vc] setProperties done ${width}x$height '
-          'dt=${DateTime.now().difference(pnT0).inMilliseconds}ms',
-        );
 
-        // Geometry is pinned now: activate the video output that create()
-        // held back because the surface had no size yet.
-        await _activatePendingVo();
-
-        rect.value = Rect.fromLTWH(
-          0.0,
-          0.0,
-          width.toDouble(),
-          height.toDouble(),
-        );
-
-        if (!waitUntilFirstFrameRenderedCompleter.isCompleted) {
-          waitUntilFirstFrameRenderedCompleter.complete();
-          debugPrint('[PN][vc] first frame ${width}x$height');
+        // Throttle bursts (quality switch, seek): see [_surfaceSizeThrottle].
+        final now = DateTime.now();
+        final last = _lastSurfaceSizeAt;
+        if (last != null && now.difference(last) < _surfaceSizeThrottle) {
+          // Coalesce: keep only the newest request and apply it when the
+          // window closes, so the surface never ends up on a stale size.
+          _surfaceSizePendingTimer?.cancel();
+          final delay = _surfaceSizeThrottle - now.difference(last);
+          _surfaceSizePendingTimer = Timer(delay, () {
+            _surfaceSizePendingTimer = null;
+            // Re-enter lock.synchronized: the timer fires outside the
+            // listener's critical section, and the property writes below
+            // must not interleave with create()/dispose() or another update.
+            lock.synchronized(
+              () => _applyVideoParamsSize(width, height, rotate),
+            );
+          });
+          return;
         }
+        await _applyVideoParamsSize(width, height, rotate);
       }),
     );
   }
@@ -437,7 +538,6 @@ class OhosVideoController extends PlatformVideoController {
       );
       if (sized) {
         await controller.setProperty('vo', configuration.vo!);
-        controller._boundVo = configuration.vo;
       } else {
         controller._pendingVo = configuration.vo;
         controller._armPendingVoTimeout();
@@ -480,8 +580,8 @@ class OhosVideoController extends PlatformVideoController {
   ///
   /// The reply is null when the view was disposed before ArkUI created its
   /// surface — leaving fullscreen right after entering it does that. Giving up
-  /// at the first null leaves mpv with `vo=null` for good, which is a black
-  /// screen with no way back, so a few deferred attempts are worth it.
+  /// at the first null used to leave mpv with `vo=null` for good, which is a
+  /// black screen with no way back, so a few deferred attempts are worth it.
   Future<Map<dynamic, dynamic>?> _waitForSurface(int viewId) async {
     for (int attempt = 0; attempt < _surfaceLookupAttempts; attempt++) {
       if (attempt > 0) {
@@ -513,6 +613,79 @@ class OhosVideoController extends PlatformVideoController {
     return null;
   }
 
+  /// Applies a buffer geometry report from the platform view, subject to the
+  /// same de-bouncing as [_applyVideoParamsSize].
+  ///
+  /// ArkUI reports the XComponent's geometry on every layout pass, and each one
+  /// that reaches mpv becomes `VOCTRL_EXTERNAL_RESIZE`: a full
+  /// `ra_gl_ctx_resize()` plus a producer buffer pool renegotiation. Dragging a
+  /// free-window on a 2in1, unfolding a foldable or rotating re-reports geometry
+  /// continuously, so this path needs the jitter band and the throttle; going
+  /// straight to `ohos-surface-size` (as it used to) made mpv resize on every
+  /// one of those frames.
+  ///
+  /// Returns whether a write was applied synchronously. A throttled report is
+  /// replayed by [_geometryPendingTimer] once the window elapses, latest-wins,
+  /// so the surface never ends up on a stale size.
+  ///
+  /// [bypassThrottle] skips the throttle window for a write that has to happen
+  /// immediately (a window that was just created needs its geometry now). The
+  /// jitter band still applies to it: writing a size mpv already has is a no-op
+  /// there anyway, because a fresh output reads the pinned `ohos-surface-size`
+  /// when it is created.
+  Future<bool> _applyGeometry(
+    int width,
+    int height, {
+    bool bypassThrottle = false,
+  }) async {
+    final appliedW = _appliedGeometryWidth;
+    final appliedH = _appliedGeometryHeight;
+
+    if (appliedW != null && appliedH != null) {
+      // Same band as the video-params path: absorbs the rounding noise of a
+      // layout pass that visually changes nothing. Applied to replayed reports
+      // too, so a coalesced value cannot overwrite a size that `videoParams`
+      // pinned in the meantime.
+      final dw = (width - appliedW).abs() / appliedW;
+      final dh = (height - appliedH).abs() / appliedH;
+      if (dw < _surfaceSizeJitterTolerance &&
+          dh < _surfaceSizeJitterTolerance) {
+        return false;
+      }
+    }
+
+    final now = DateTime.now();
+    final last = _lastSurfaceSizeAt;
+    if (!bypassThrottle &&
+        last != null &&
+        now.difference(last) < _surfaceSizeThrottle) {
+      // Coalesce: keep only the newest geometry and apply it when the window
+      // closes.
+      _geometryPendingTimer?.cancel();
+      final delay = _surfaceSizeThrottle - now.difference(last);
+      _geometryPendingTimer = Timer(delay, () {
+        _geometryPendingTimer = null;
+        // The timer fires outside the listener's critical section; re-enter the
+        // lock so the write cannot interleave with a rebind or dispose.
+        unawaited(
+          lock.synchronized(() async {
+            if (_platformViewId == null) {
+              return;
+            }
+            await _applyGeometry(width, height, bypassThrottle: true);
+          }),
+        );
+      });
+      return false;
+    }
+
+    await setProperty('ohos-surface-size', '${width}x$height');
+    _appliedGeometryWidth = width;
+    _appliedGeometryHeight = height;
+    _lastSurfaceSizeAt = DateTime.now();
+    return true;
+  }
+
   /// Points mpv at [surface], the XComponent surface of the view [viewId].
   ///
   /// [width] and [height] are the buffer geometry ArkUI reported, or 0 when it
@@ -538,9 +711,11 @@ class OhosVideoController extends PlatformVideoController {
         // Same surface, still bound: this is a geometry update, not a rebind.
         // Re-pointing the output would tear the video chain down and flash the
         // picture for nothing; writing the size alone is enough, mpv turns it
-        // into a resize of the existing output.
+        // into a resize of the existing output. This is the hot path — ArkUI
+        // reports geometry on every layout pass — so it goes through
+        // [_applyGeometry]'s jitter band and throttle.
         if (sized) {
-          await setProperty('ohos-surface-size', '${width}x$height');
+          await _applyGeometry(width, height);
         }
         return;
       }
@@ -570,9 +745,18 @@ class OhosVideoController extends PlatformVideoController {
       // VOCTRL_EXTERNAL_RESIZE. Writing it first would instead reach for the
       // window that is being torn down.
       if (_boundVo != null && sized) {
+        // A coalesced report from the surface that is going away must not fire
+        // afterwards and resize the new output.
+        _geometryPendingTimer?.cancel();
+        _geometryPendingTimer = null;
         await setProperty('wid', surface.toString());
         _boundSurface = surface;
-        await setProperty('ohos-surface-size', '${width}x$height');
+        // Bypasses the throttle (the new output should get its geometry now)
+        // but not the jitter band: when the replacement surface has the same
+        // geometry as the one it replaced — what a colour mode change does —
+        // the output created above already reads the pinned size and the write
+        // is unnecessary.
+        await _applyGeometry(width, height, bypassThrottle: true);
       } else {
         // No output running (first attach, or one still held back for geometry),
         // or no geometry to activate it with: bring it up from scratch. As with
@@ -581,6 +765,8 @@ class OhosVideoController extends PlatformVideoController {
         // activated.
         _boundVo = null;
         _boundSurface = null;
+        _geometryPendingTimer?.cancel();
+        _geometryPendingTimer = null;
         await setProperty('vo', 'null');
         await setProperty('wid', surface.toString());
         _boundSurface = surface;
@@ -591,7 +777,7 @@ class OhosVideoController extends PlatformVideoController {
           _pendingVo = null;
           _pendingVoTimeoutTimer?.cancel();
           _pendingVoTimeoutTimer = null;
-          await setProperty('ohos-surface-size', '${width}x$height');
+          await _applyGeometry(width, height, bypassThrottle: true);
           await setProperty('vo', configuration.vo!);
           _boundVo = configuration.vo;
         } else {
@@ -645,9 +831,22 @@ class OhosVideoController extends PlatformVideoController {
   }
 
   /// Detaches and releases the platform view backing this controller.
-  Future<void> detachPlatformView() async {
-    final viewId = _platformViewId;
-    if (viewId == null) {
+  ///
+  /// [viewId] scopes the detach to the view that is going away. Two widgets may
+  /// own the same controller at once — the page player and, on HarmonyOS, the
+  /// in-app picture-in-picture overlay both render a [Video] against it — and
+  /// the outgoing one disposes *after* the incoming one has already attached.
+  /// Without the scope the outgoing view would unbind the surface the incoming
+  /// view just bound: mpv's `vo` and the `wid` property get cleared, and the
+  /// video goes black until something rebinds it.
+  Future<void> detachPlatformView({int? viewId}) async {
+    final attached = _platformViewId;
+    if (attached == null) {
+      return;
+    }
+    // A different view has taken over since this one was mounted: leave it
+    // bound, and do not dispose the view that is still in the layer tree.
+    if (viewId != null && attached != viewId) {
       return;
     }
     _platformViewId = null;
@@ -667,7 +866,7 @@ class OhosVideoController extends PlatformVideoController {
     await _channel.invokeMethod(
       'PlatformView.Dispose',
       {
-        'viewId': viewId.toString(),
+        'viewId': attached.toString(),
       },
     );
   }
@@ -704,9 +903,13 @@ class OhosVideoController extends PlatformVideoController {
     debugPrint('[PN][vc] dispose begin');
     _pendingVo = null;
     // Timers must not fire into a controller whose surface is already gone:
-    // they would write `vo` against a released one.
+    // they would write `ohos-surface-size` and `vo` against a released one.
     _pendingVoTimeoutTimer?.cancel();
     _pendingVoTimeoutTimer = null;
+    _surfaceSizePendingTimer?.cancel();
+    _surfaceSizePendingTimer = null;
+    _geometryPendingTimer?.cancel();
+    _geometryPendingTimer = null;
     await playingSubscription?.cancel();
     playingSubscription = null;
     // Release the hint explicitly: it is scoped to this player's playback and
@@ -736,18 +939,25 @@ class OhosVideoController extends PlatformVideoController {
     final handle = _handle;
     if (handle != null) {
       _controllers.remove(handle);
-      try {
-        await _channel.invokeMethod(
-          'VideoOutputManager.Dispose',
-          {
-            'handle': handle.toString(),
-          },
-        );
-      } catch (exception, stacktrace) {
-        // A failed platform call must not skip the rest of the teardown.
-        debugPrint('[PN][vc] dispose: unregister texture failed: $exception');
-        debugPrint(stacktrace.toString());
-      }
+      await _channel.invokeMethod(
+        'VideoOutputManager.Dispose',
+        {
+          'handle': handle.toString(),
+        },
+      );
+      // VideoOutputManager.Dispose only unregisters the texture; the engine
+      // tears the GPU side down on the raster thread afterwards
+      // (OHOSExternalTexture::OnTextureUnregistered drops the DlImage, clears
+      // the buffer LRU and destroys the Vulkan resources). Returning before
+      // that finishes lets the next controller create a fresh texture while
+      // the previous one still holds Surface-backed memory -- on a repeated
+      // create/dispose cycle that is a real GPU leak, and it also races the
+      // per-frame acquire path. Give the raster thread a chance to run it.
+      //
+      // A fixed frame of grace, not a handshake: the engine exposes no
+      // completion signal for unregistration, and blocking teardown on a
+      // renderer callback risks stalling Player.dispose() outright.
+      await Future<void>.delayed(const Duration(milliseconds: 16));
     }
     debugPrint('[PN][vc] dispose done dt=${pnSw.elapsedMilliseconds}ms');
     wid.dispose();
