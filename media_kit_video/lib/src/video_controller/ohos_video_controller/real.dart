@@ -624,23 +624,61 @@ class OhosVideoController extends PlatformVideoController {
         return;
       }
 
-      // A different surface, or one that was never activated: the output has
-      // to be pointed at it from scratch. As with the texture path, the
-      // surface has to be known before the GPU video output is brought up, and
-      // it has to carry a size before the output is activated.
-      _boundVo = null;
-      await setProperty('vo', 'null');
-      await setProperty('wid', surface.toString());
-      _boundSurface = surface;
-      if (sized) {
+      // A different surface while an output is already running: what a dark
+      // mode toggle does. `flutter_ohos` rebuilds every platform view's node on
+      // a colour mode change, which replaces the XComponent and its surface
+      // (see [_onMethodCall]).
+      //
+      // `wid` is an `UPDATE_VO` option, so writing it alone already makes mpv
+      // tear the running output down, create a new one and re-run the video
+      // chain against the new window — everything the `vo`/`wid`/`vo` dance
+      // below achieves, but in ONE teardown. That dance is right when nothing
+      // is running yet, and harmful here: three full output reinits, each
+      // followed by the seek `UPDATE_VO` queues, are what makes the picture
+      // blink and re-buffer as if the player had been rebuilt.
+      //
+      // Both writes require a size. Without one, mpv's first reconfiguration on
+      // the new window fails and that failure is terminal, so a replacement
+      // that arrives before ArkUI reported the geometry takes the slow path and
+      // lets [_pendingVo] activate the output once the size is known.
+      //
+      // The size is written after the rebind, i.e. against the window that
+      // survives it: the output the `wid` write creates reads the size pinned
+      // for the previous surface (correct across a colour mode change, which
+      // does not resize anything) and the write then corrects it through
+      // VOCTRL_EXTERNAL_RESIZE. Writing it first would instead reach for the
+      // window that is being torn down.
+      if (_boundVo != null && sized) {
+        await setProperty('wid', surface.toString());
+        _boundSurface = surface;
         await setProperty('ohos-surface-size', '${width}x$height');
-        await setProperty('vo', configuration.vo!);
-        _boundVo = configuration.vo;
       } else {
-        // Geometry unknown: activate later, from the size report or the
-        // timeout.
-        _pendingVo = configuration.vo;
-        _armPendingVoTimeout();
+        // No output running (first attach, or one still held back for geometry),
+        // or no geometry to activate it with: bring it up from scratch. As with
+        // the texture path, the surface has to be known before the GPU video
+        // output is created, and it has to carry a size before the output is
+        // activated.
+        _boundVo = null;
+        _boundSurface = null;
+        await setProperty('vo', 'null');
+        await setProperty('wid', surface.toString());
+        _boundSurface = surface;
+        if (sized) {
+          // Activated here, so a held-back activation (and its timer) belongs to
+          // this same output and must not fire again: a second `vo` write is
+          // another full reinit of a chain that is already running.
+          _pendingVo = null;
+          _pendingVoTimeoutTimer?.cancel();
+          _pendingVoTimeoutTimer = null;
+          await setProperty('ohos-surface-size', '${width}x$height');
+          await setProperty('vo', configuration.vo!);
+          _boundVo = configuration.vo;
+        } else {
+          // Geometry unknown: activate later, from the size report or the
+          // timeout.
+          _pendingVo = configuration.vo;
+          _armPendingVoTimeout();
+        }
       }
     });
 
