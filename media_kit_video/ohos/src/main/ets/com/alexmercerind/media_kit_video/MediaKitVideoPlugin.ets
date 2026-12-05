@@ -56,7 +56,9 @@ export default class MediaKitVideoPlugin implements FlutterPlugin, MethodCallHan
     // when platform view rendering is requested (needed for HDR output).
     this.platformViewFactory = new MediaKitVideoPlatformViewFactory(
       (viewId: number, surfaceId: string, width: number, height: number) =>
-        this.notifySurfaceReplaced(viewId, surfaceId, width, height));
+        this.notifySurfaceReplaced(viewId, surfaceId, width, height),
+      (viewId: number, surfaceId: string) =>
+        this.notifySurfaceDestroyed(viewId, surfaceId));
     binding.getPlatformViewRegistry()
       ?.registerViewFactory(MEDIA_KIT_VIDEO_VIEW_TYPE, this.platformViewFactory);
   }
@@ -81,6 +83,16 @@ export default class MediaKitVideoPlugin implements FlutterPlugin, MethodCallHan
     args.set('width', width.toString());
     args.set('height', height.toString());
     this.channel?.invokeMethod('PlatformView.SurfaceChanged', args);
+  }
+
+  // The XComponent behind a platform view was destroyed with no replacement
+  // (see MediaKitVideoPlatformView.onSurfaceDestroyed). mpv is still pointed at
+  // that window, so the Dart side hands the output to whatever view is left.
+  private notifySurfaceDestroyed(viewId: number, surfaceId: string): void {
+    const args: Map<string, string> = new Map();
+    args.set('viewId', viewId.toString());
+    args.set('surfaceId', surfaceId);
+    this.channel?.invokeMethod('PlatformView.SurfaceDestroyed', args);
   }
 
   onMethodCall(call: MethodCall, result: MethodResult): void {
