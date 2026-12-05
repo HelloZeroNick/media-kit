@@ -2733,22 +2733,20 @@ class NativePlayer extends PlatformPlayer {
         'dither': 'no',
         'cache': 'yes',
         'cache-on-disk': 'yes',
-        // HarmonyOS only: both options below exist to turn two of the failure
-        // states the playback watchdog detects into recoverable ones. They are
-        // scoped here because each changes behaviour the other platforms rely
-        // on.
+        // HarmonyOS only. Scoped here because it changes behaviour the other
+        // platforms rely on.
         if (Platform.operatingSystem == 'ohos') ...{
-          // An audio output that cannot be opened must not deselect the track:
-          // the null fallback keeps the chain (and the track) alive, which is
-          // the only state from which the output can be reloaded later.
-          // Falling back to a silent driver is strictly better than a track
-          // that mpv never re-selects.
-          'audio-fallback-to-null': 'yes',
           // ffmpeg's http layer only reconnects *seekable* inputs by default; a
           // live or fragmented stream is flagged non-seekable and its read loop
           // ignores the reconnect options entirely. This lets it retry those as
           // well. The bounds matter: an unbounded reconnect would turn a stream
           // that is genuinely over into one that never reports its end.
+          //
+          // Deliberately *not* setting audio-fallback-to-null here. libmpv now
+          // retries a failed audio output itself, and the null fallback would
+          // hide every failure behind a silent driver that opens successfully:
+          // the track is never deselected, the retry never runs, and the user
+          // gets permanent silence with a healthy-looking audio chain.
           'stream-lavf-o': [
             'reconnect_streamed=1',
             'reconnect_delay_max=7',
