@@ -161,6 +161,18 @@ class OhosVideoController extends PlatformVideoController {
   int? _appliedWidth;
   int? _appliedHeight;
 
+  /// Geometry last forwarded for the platform view's own surface.
+  ///
+  /// Tracked apart from [_appliedWidth]/[_appliedHeight] because the two sizes
+  /// come from different sources: those two are the video's own resolution,
+  /// this pair is the XComponent's buffer geometry as ArkUI reports it.
+  int? _appliedGeometryWidth;
+  int? _appliedGeometryHeight;
+
+  /// A geometry report that arrived inside [_surfaceSizeThrottle] and still has
+  /// to be applied once the window elapses.
+  Timer? _geometryPendingTimer;
+
   /// Pins the render surface to a size derived from [VideoParams].
   ///
   /// Split out of the [videoParams] listener so the throttle in
@@ -204,6 +216,15 @@ class OhosVideoController extends PlatformVideoController {
     await setProperties({
       'ohos-surface-size': [width, height].join('x'),
     });
+    // This write also sets the render geometry, so the platform-view geometry
+    // bookkeeping has to follow it. Otherwise a later layout report repeating
+    // this same size would pass [_applyGeometry]'s jitter band against a stale
+    // value and be written again.
+    _appliedGeometryWidth = width;
+    _appliedGeometryHeight = height;
+    // A coalesced layout report from before this pin describes the old size.
+    _geometryPendingTimer?.cancel();
+    _geometryPendingTimer = null;
     debugPrint(
       '[PN][vc] setProperties done ${width}x$height '
       'dt=${DateTime.now().difference(pnT0).inMilliseconds}ms',
@@ -592,6 +613,79 @@ class OhosVideoController extends PlatformVideoController {
     return null;
   }
 
+  /// Applies a buffer geometry report from the platform view, subject to the
+  /// same de-bouncing as [_applyVideoParamsSize].
+  ///
+  /// ArkUI reports the XComponent's geometry on every layout pass, and each one
+  /// that reaches mpv becomes `VOCTRL_EXTERNAL_RESIZE`: a full
+  /// `ra_gl_ctx_resize()` plus a producer buffer pool renegotiation. Dragging a
+  /// free-window on a 2in1, unfolding a foldable or rotating re-reports geometry
+  /// continuously, so this path needs the jitter band and the throttle; going
+  /// straight to `ohos-surface-size` (as it used to) made mpv resize on every
+  /// one of those frames.
+  ///
+  /// Returns whether a write was applied synchronously. A throttled report is
+  /// replayed by [_geometryPendingTimer] once the window elapses, latest-wins,
+  /// so the surface never ends up on a stale size.
+  ///
+  /// [bypassThrottle] skips the throttle window for a write that has to happen
+  /// immediately (a window that was just created needs its geometry now). The
+  /// jitter band still applies to it: writing a size mpv already has is a no-op
+  /// there anyway, because a fresh output reads the pinned `ohos-surface-size`
+  /// when it is created.
+  Future<bool> _applyGeometry(
+    int width,
+    int height, {
+    bool bypassThrottle = false,
+  }) async {
+    final appliedW = _appliedGeometryWidth;
+    final appliedH = _appliedGeometryHeight;
+
+    if (appliedW != null && appliedH != null) {
+      // Same band as the video-params path: absorbs the rounding noise of a
+      // layout pass that visually changes nothing. Applied to replayed reports
+      // too, so a coalesced value cannot overwrite a size that `videoParams`
+      // pinned in the meantime.
+      final dw = (width - appliedW).abs() / appliedW;
+      final dh = (height - appliedH).abs() / appliedH;
+      if (dw < _surfaceSizeJitterTolerance &&
+          dh < _surfaceSizeJitterTolerance) {
+        return false;
+      }
+    }
+
+    final now = DateTime.now();
+    final last = _lastSurfaceSizeAt;
+    if (!bypassThrottle &&
+        last != null &&
+        now.difference(last) < _surfaceSizeThrottle) {
+      // Coalesce: keep only the newest geometry and apply it when the window
+      // closes.
+      _geometryPendingTimer?.cancel();
+      final delay = _surfaceSizeThrottle - now.difference(last);
+      _geometryPendingTimer = Timer(delay, () {
+        _geometryPendingTimer = null;
+        // The timer fires outside the listener's critical section; re-enter the
+        // lock so the write cannot interleave with a rebind or dispose.
+        unawaited(
+          lock.synchronized(() async {
+            if (_platformViewId == null) {
+              return;
+            }
+            await _applyGeometry(width, height, bypassThrottle: true);
+          }),
+        );
+      });
+      return false;
+    }
+
+    await setProperty('ohos-surface-size', '${width}x$height');
+    _appliedGeometryWidth = width;
+    _appliedGeometryHeight = height;
+    _lastSurfaceSizeAt = DateTime.now();
+    return true;
+  }
+
   /// Points mpv at [surface], the XComponent surface of the view [viewId].
   ///
   /// [width] and [height] are the buffer geometry ArkUI reported, or 0 when it
@@ -617,9 +711,11 @@ class OhosVideoController extends PlatformVideoController {
         // Same surface, still bound: this is a geometry update, not a rebind.
         // Re-pointing the output would tear the video chain down and flash the
         // picture for nothing; writing the size alone is enough, mpv turns it
-        // into a resize of the existing output.
+        // into a resize of the existing output. This is the hot path — ArkUI
+        // reports geometry on every layout pass — so it goes through
+        // [_applyGeometry]'s jitter band and throttle.
         if (sized) {
-          await setProperty('ohos-surface-size', '${width}x$height');
+          await _applyGeometry(width, height);
         }
         return;
       }
@@ -649,9 +745,18 @@ class OhosVideoController extends PlatformVideoController {
       // VOCTRL_EXTERNAL_RESIZE. Writing it first would instead reach for the
       // window that is being torn down.
       if (_boundVo != null && sized) {
+        // A coalesced report from the surface that is going away must not fire
+        // afterwards and resize the new output.
+        _geometryPendingTimer?.cancel();
+        _geometryPendingTimer = null;
         await setProperty('wid', surface.toString());
         _boundSurface = surface;
-        await setProperty('ohos-surface-size', '${width}x$height');
+        // Bypasses the throttle (the new output should get its geometry now)
+        // but not the jitter band: when the replacement surface has the same
+        // geometry as the one it replaced — what a colour mode change does —
+        // the output created above already reads the pinned size and the write
+        // is unnecessary.
+        await _applyGeometry(width, height, bypassThrottle: true);
       } else {
         // No output running (first attach, or one still held back for geometry),
         // or no geometry to activate it with: bring it up from scratch. As with
@@ -660,6 +765,8 @@ class OhosVideoController extends PlatformVideoController {
         // activated.
         _boundVo = null;
         _boundSurface = null;
+        _geometryPendingTimer?.cancel();
+        _geometryPendingTimer = null;
         await setProperty('vo', 'null');
         await setProperty('wid', surface.toString());
         _boundSurface = surface;
@@ -670,7 +777,7 @@ class OhosVideoController extends PlatformVideoController {
           _pendingVo = null;
           _pendingVoTimeoutTimer?.cancel();
           _pendingVoTimeoutTimer = null;
-          await setProperty('ohos-surface-size', '${width}x$height');
+          await _applyGeometry(width, height, bypassThrottle: true);
           await setProperty('vo', configuration.vo!);
           _boundVo = configuration.vo;
         } else {
@@ -791,6 +898,8 @@ class OhosVideoController extends PlatformVideoController {
     _pendingVoTimeoutTimer = null;
     _surfaceSizePendingTimer?.cancel();
     _surfaceSizePendingTimer = null;
+    _geometryPendingTimer?.cancel();
+    _geometryPendingTimer = null;
     await playingSubscription?.cancel();
     playingSubscription = null;
     // Release the hint explicitly: it is scoped to this player's playback and
