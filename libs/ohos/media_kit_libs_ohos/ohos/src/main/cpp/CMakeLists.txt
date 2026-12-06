@@ -52,8 +52,8 @@ endfunction()
 set(LIBMPV "libmpv_aarch64.zip")
 
 # Download URL & SHA256 hash of the libmpv archive.
-set(LIBMPV_URL "https://github.com/HelloZeroNick/libmpv-ohos-build/releases/download/20261205/${LIBMPV}")
-set(LIBMPV_SHA "e9eb2586e4c12ee30d077de3ebb7289fd551b27cffaba584c4bc1993d7893d02")
+set(LIBMPV_URL "https://github.com/HelloZeroNick/libmpv-ohos-build/releases/download/20261206/${LIBMPV}")
+set(LIBMPV_SHA "c3d91fb96ac6fd56d0b5e24b861c301169fcaf7cbd5bc3a3fa823e661a6fda5c")
 
 # Download location of the libmpv archive.
 set(LIBMPV_ARCHIVE "${CMAKE_CURRENT_SOURCE_DIR}/${LIBMPV}")
