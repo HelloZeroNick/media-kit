@@ -17,9 +17,9 @@ migrate_working_dir/
 .idea/
 .cxx
 
-# The .vscode folder contains launch configuration and tasks you configure in
-# VS Code which you may wish to be included in version control, so this line
-# is commented out by default.
+# The .vscode folder contains launch configuration and tasks you configure to launch
+# from within VS Code. Please make sure they do not contain absolute paths to
+# locations on your own machine.
 #.vscode/
 
 # Flutter/Dart/Pub related
@@ -32,3 +32,15 @@ build/
 
 # Libraries should not include pubspec.lock, per https://dart.dev/guides/libraries/private-files#pubspeclock.
 /pubspec.lock
+
+# libmpv build outputs. libs/ohos/media_kit_libs_ohos/ohos/src/main/cpp/
+# CMakeLists.txt downloads libmpv_aarch64.zip (verified against LIBMPV_SHA)
+# and extracts it into libs/arm64-v8a/. Both are generated at build time; only
+# the version pin in that CMakeLists.txt belongs in the repository. Committing
+# them makes CMake's "skip extraction if the directory is not empty" check
+# silently keep a stale libmpv.so.
+libs/ohos/media_kit_libs_ohos/ohos/libs/
+libs/ohos/media_kit_libs_ohos/ohos/src/main/cpp/libmpv_aarch64.zip
+
+# OHOS / ArkTS build cache
+media_kit_test/ohos/.cache/
