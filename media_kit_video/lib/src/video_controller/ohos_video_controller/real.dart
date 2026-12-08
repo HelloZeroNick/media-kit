@@ -425,12 +425,11 @@ class OhosVideoController extends PlatformVideoController {
       '[PN][vc] create begin usePlatformView=${configuration.usePlatformView} '
       'hwdec=${configuration.hwdec} vo=${configuration.vo}',
     );
+
     final bool isEmulator = await _channel.invokeMethod('Utils.IsEmulator');
     if (isEmulator) {
-      throw UnsupportedError(
-        '[VideoController] does not support emulator.'
-        ' '
-        'Please use actual device.',
+      debugPrint(
+        'media_kit: HarmonyOS emulator detected; forcing software decoding.',
       );
     }
 
@@ -442,7 +441,9 @@ class OhosVideoController extends PlatformVideoController {
     // Update [configuration] to have default values.
     configuration = configuration.copyWith(
       vo: configuration.vo ?? 'gpu-next',
-      hwdec: configuration.hwdec ?? await getDefaultHwdec(),
+      hwdec: isEmulator
+          ? 'no'
+          : (configuration.hwdec ?? await getDefaultHwdec()),
     );
 
     // Retrieve the native handle of the [Player].
